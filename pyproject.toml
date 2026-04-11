@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agri-mllm"
+version = "0.1.0"
+description = "Agricultural multi-input multimodal assistant"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "torch>=2.2.0",
+  "transformers>=4.40.0",
+  "tqdm>=4.66.0",
+  "datasets>=2.18.0",
+  "Pillow>=10.2.0",
+  "PyMuPDF>=1.24.0",
+  "librosa>=0.10.2",
+  "soundfile>=0.12.1",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
