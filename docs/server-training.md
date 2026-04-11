@@ -87,7 +87,7 @@ chmod +x scripts/server_train.sh
 
 ```bash
 chmod +x scripts/server_prepare_and_train.sh
-MODE=plantvillage PV_CONFIG_NAME=default PV_MAX_SAMPLES=512 ./scripts/server_prepare_and_train.sh
+MODE=plantvillage PV_CONFIG_NAME=color PV_MAX_SAMPLES=512 ./scripts/server_prepare_and_train.sh
 ```
 
 ### Sample smoke-test mode

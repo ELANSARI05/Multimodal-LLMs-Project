@@ -45,7 +45,15 @@ class FeatureBackedMultimodalDataset(Dataset):
         path = Path(value)
         if path.is_absolute():
             return path
-        return (self.root_dir / path).resolve()
+
+        if path.exists():
+            return path.resolve()
+
+        candidate = (self.root_dir / path).resolve()
+        if candidate.exists():
+            return candidate
+
+        return candidate
 
     def _load_feature_tensor(self, value: str | None) -> torch.Tensor | None:
         path = self._resolve_feature_path(value)

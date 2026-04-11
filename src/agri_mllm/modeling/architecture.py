@@ -204,6 +204,8 @@ class AgricultureMultiInputModel(nn.Module):
             extended_labels = labels
 
         inputs_embeds = self.input_layer_norm(self.dropout(inputs_embeds))
+        llm_input_dtype = self.llm.get_input_embeddings().weight.dtype
+        inputs_embeds = inputs_embeds.to(dtype=llm_input_dtype)
         return BuildInputsResult(
             inputs_embeds=inputs_embeds,
             attention_mask=extended_attention_mask,

@@ -139,7 +139,7 @@ You can now prepare real features in three ways:
 ### 1. Fastest path: PlantVillage image-only training
 
 ```bash
-MODE=plantvillage PV_CONFIG_NAME=default PV_MAX_SAMPLES=512 ./scripts/server_prepare_and_train.sh
+MODE=plantvillage PV_CONFIG_NAME=color PV_MAX_SAMPLES=512 ./scripts/server_prepare_and_train.sh
 ```
 
 This downloads PlantVillage, extracts real crop-image features, writes `data/plantvillage/train.jsonl`, and starts training automatically.
