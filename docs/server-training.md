@@ -11,6 +11,9 @@ This project is designed to be developed locally and trained on a Linux GPU serv
 5. Run the training launcher.
 6. Download the saved adapter weights from `outputs/adapter_training/`.
 
+If you want one command for both preparation and training, use:
+- `scripts/server_prepare_and_train.sh`
+
 ## Files to upload
 
 At minimum, upload:
@@ -65,11 +68,44 @@ This uses `python3` by default. If your server uses another binary:
 PYTHON_BIN=python3.10 ./scripts/server_setup.sh
 ```
 
+If virtualenv creation fails, especially on Colab or notebook-style environments, install directly into the current Python environment:
+
+```bash
+USE_VENV=0 ./scripts/server_setup.sh
+```
+
 ## 4. Launch training
 
 ```bash
 chmod +x scripts/server_train.sh
 ./scripts/server_train.sh
+```
+
+## 4b. Run preparation plus training in one command
+
+### PlantVillage mode
+
+```bash
+chmod +x scripts/server_prepare_and_train.sh
+MODE=plantvillage PV_MAX_SAMPLES=512 ./scripts/server_prepare_and_train.sh
+```
+
+### Sample smoke-test mode
+
+```bash
+MODE=sample ./scripts/server_prepare_and_train.sh
+```
+
+### Custom multimodal mode
+
+```bash
+MODE=custom \
+ANNOTATIONS_JSONL=data/annotations/train_annotations.jsonl \
+CROP_IMAGE_INPUT_DIR=data/raw/crop_images \
+PDF_INPUT_DIR=data/raw/papers \
+AUDIO_INPUT_DIR=data/raw/audio \
+TRAIN_JSONL=data/processed/train.jsonl \
+./scripts/server_prepare_and_train.sh
 ```
 
 For the PlantVillage-prepared dataset, a direct command is:

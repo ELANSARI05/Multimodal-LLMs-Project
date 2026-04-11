@@ -36,6 +36,7 @@ This is a practical default because it is small enough to start adapter training
 - `src/agri_mllm/training/train_adapters.py`
 - `scripts/server_setup.sh`
 - `scripts/server_train.sh`
+- `scripts/server_prepare_and_train.sh`
 - `scripts/generate_sample_features.py`
 - `scripts/extract_image_features.py`
 - `scripts/extract_pdf_figure_features.py`
@@ -79,6 +80,23 @@ source .venv/bin/activate
 
 Full server instructions are in `docs/server-training.md`.
 
+If virtualenv creation fails on Colab or a managed notebook environment, use:
+
+```bash
+USE_VENV=0 ./scripts/server_setup.sh
+```
+
+## One-command pipeline
+
+You can also run preparation plus training with one script:
+
+```bash
+chmod +x scripts/server_prepare_and_train.sh
+./scripts/server_prepare_and_train.sh
+```
+
+Default mode is `plantvillage`.
+
 ## Training data format
 
 The adapter training loop expects a JSONL file with records like:
@@ -121,24 +139,10 @@ You can now prepare real features in three ways:
 ### 1. Fastest path: PlantVillage image-only training
 
 ```bash
-python scripts/prepare_plantvillage_training.py --max-samples 512
+MODE=plantvillage PV_MAX_SAMPLES=512 ./scripts/server_prepare_and_train.sh
 ```
 
-This downloads PlantVillage, extracts real crop-image features, and writes:
-- `data/plantvillage/train.jsonl`
-- `data/plantvillage/features/*.pt`
-
-Then train with:
-
-```bash
-python -m agri_mllm.training.train_adapters \
-  --train-jsonl data/plantvillage/train.jsonl \
-  --batch-size 2 \
-  --epochs 1 \
-  --output-dir outputs/plantvillage_adapter_training
-```
-
-The trainer can now infer feature dimensions automatically from the `.pt` files.
+This downloads PlantVillage, extracts real crop-image features, writes `data/plantvillage/train.jsonl`, and starts training automatically.
 
 ### 2. Real crop-image features from your own image folder
 
@@ -183,4 +187,16 @@ python scripts/build_train_manifest.py \
   --crop-feature-dir data/processed/crop_image_features \
   --pdf-feature-dir data/processed/pdf_figure_features \
   --audio-feature-dir data/processed/audio_features
+```
+
+Or use one command in custom mode:
+
+```bash
+MODE=custom \
+ANNOTATIONS_JSONL=data/annotations/train_annotations.jsonl \
+CROP_IMAGE_INPUT_DIR=data/raw/crop_images \
+PDF_INPUT_DIR=data/raw/papers \
+AUDIO_INPUT_DIR=data/raw/audio \
+TRAIN_JSONL=data/processed/train.jsonl \
+./scripts/server_prepare_and_train.sh
 ```
