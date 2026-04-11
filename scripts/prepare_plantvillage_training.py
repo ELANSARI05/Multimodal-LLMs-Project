@@ -6,14 +6,18 @@ from pathlib import Path
 
 import torch
 from datasets import load_dataset
+from huggingface_hub import hf_hub_download
+from PIL import Image
 from transformers import AutoModel, AutoProcessor
+
+DATASET_REPO_ID = "mohanty/PlantVillage"
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Prepare a real image-only training set from PlantVillage.")
     parser.add_argument("--output-root", default="data/plantvillage")
-    parser.add_argument("--config-name", default="color")
-    parser.add_argument("--split", default="train")
+    parser.add_argument("--config-name", choices=["color", "grayscale", "segmented"], default="color")
+    parser.add_argument("--split", choices=["train", "test"], default="train")
     parser.add_argument("--max-samples", type=int, default=512)
     parser.add_argument("--model-name", default="openai/clip-vit-base-patch32")
     parser.add_argument("--batch-size", type=int, default=8)
@@ -34,25 +38,84 @@ def batched(items, batch_size: int):
         yield items[start : start + batch_size]
 
 
+def parse_rel_path(rel_path: str) -> tuple[str, str]:
+    label = Path(rel_path).parent.name
+    if "___" in label:
+        crop, disease = label.split("___", 1)
+    else:
+        crop, disease = "plant", label
+    return crop, disease
+
+
+def safe_sample_id(rel_path: str) -> str:
+    path = Path(rel_path)
+    label = path.parent.name.replace("/", "_").replace("\\", "_").replace(" ", "_")
+    stem = path.stem.replace("/", "_").replace("\\", "_").replace(" ", "_")
+    return f"{label}__{stem}"
+
+
+def resolve_dataset_rows(split: str, config_name: str) -> list[str]:
+    dataset = load_dataset(DATASET_REPO_ID, split=split)
+    print(f"Loaded PlantVillage columns: {dataset.column_names}")
+
+    rows: list[str] = []
+    prefix = f"raw/{config_name}/"
+    for item in dataset:
+        if "image" in item and not isinstance(item["image"], str):
+            raise ValueError(
+                "The dataset now exposes a direct image column. This script currently expects path-like rows "
+                "for PlantVillage and should be updated for the new schema."
+            )
+
+        rel_path = item.get("text") or item.get("image") or item.get("path")
+        if not isinstance(rel_path, str):
+            continue
+        if rel_path.startswith(prefix):
+            rows.append(rel_path)
+
+    if not rows:
+        raise ValueError(
+            f"No PlantVillage rows matched config '{config_name}' in split '{split}'. "
+            f"Available columns were: {dataset.column_names}"
+        )
+    return rows
+
+
+def download_image(rel_path: str) -> str:
+    return hf_hub_download(
+        repo_id=DATASET_REPO_ID,
+        repo_type="dataset",
+        filename=rel_path,
+    )
+
+
 def main() -> None:
     args = parse_args()
     output_root = Path(args.output_root)
     feature_dir = output_root / "features"
-    feature_dir.mkdir(parents=True, exist_ok=True)
     train_jsonl = output_root / "train.jsonl"
     annotations_jsonl = output_root / "annotations.jsonl"
+    feature_dir.mkdir(parents=True, exist_ok=True)
 
-    dataset = load_dataset("mohanty/PlantVillage", args.config_name, split=args.split)
+    rel_paths = resolve_dataset_rows(args.split, args.config_name)
     if args.max_samples > 0:
-        dataset = dataset.select(range(min(args.max_samples, len(dataset))))
+        rel_paths = rel_paths[: min(args.max_samples, len(rel_paths))]
+
+    print(f"Selected {len(rel_paths)} PlantVillage samples for config '{args.config_name}' and split '{args.split}'")
 
     processor = AutoProcessor.from_pretrained(args.model_name)
     model = AutoModel.from_pretrained(args.model_name).to(args.device).eval()
 
-    rows = [dataset[idx] for idx in range(len(dataset))]
     with train_jsonl.open("w", encoding="utf-8") as train_file, annotations_jsonl.open("w", encoding="utf-8") as ann_file:
-        for batch_rows in batched(rows, args.batch_size):
-            images = [row["image"].convert("RGB") for row in batch_rows]
+        for batch_rel_paths in batched(rel_paths, args.batch_size):
+            local_paths: list[Path] = []
+            images: list[Image.Image] = []
+
+            for rel_path in batch_rel_paths:
+                local_path = download_image(rel_path)
+                local_paths.append(Path(local_path))
+                images.append(Image.open(local_path).convert("RGB"))
+
             inputs = processor(images=images, return_tensors="pt")
             inputs = {key: value.to(args.device) for key, value in inputs.items()}
 
@@ -67,14 +130,15 @@ def main() -> None:
                         features = outputs.last_hidden_state.mean(dim=1)
 
             features = features.detach().cpu()
-            for row, feature in zip(batch_rows, features, strict=True):
-                sample_id = str(row.get("leaf_id") or row.get("label") or len(row))
-                sample_id = sample_id.replace("/", "_").replace("\\", "_").replace(" ", "_")
+            for rel_path, local_path, feature in zip(batch_rel_paths, local_paths, features, strict=True):
+                crop, disease = parse_rel_path(rel_path)
+                sample_id = safe_sample_id(rel_path)
                 feature_path = feature_dir / f"{sample_id}.pt"
                 torch.save(feature.unsqueeze(0), feature_path)
 
-                prompt = f"What disease or health condition is shown in this {row['crop']} leaf image?"
-                answer = answer_from_crop_and_disease(row["crop"], row["disease"])
+                prompt = f"What disease or health condition is shown in this {crop} leaf image?"
+                answer = answer_from_crop_and_disease(crop, disease)
+
                 train_record = {
                     "prompt": prompt,
                     "answer": answer,
@@ -82,10 +146,10 @@ def main() -> None:
                 }
                 ann_record = {
                     "id": sample_id,
-                    "crop": row["crop"],
-                    "disease": row["disease"],
-                    "label": row["label"],
-                    "leaf_id": row["leaf_id"],
+                    "source_rel_path": rel_path,
+                    "downloaded_path": str(local_path),
+                    "crop": crop,
+                    "disease": disease,
                     "feature_path": str(feature_path),
                     "prompt": prompt,
                     "answer": answer,

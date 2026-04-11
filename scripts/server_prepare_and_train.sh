@@ -74,7 +74,7 @@ prepare_sample() {
 
 prepare_plantvillage() {
   local pv_output_root="${PV_OUTPUT_ROOT:-data/plantvillage}"
-  local pv_config_name="${PV_CONFIG_NAME:-color}"
+  local pv_config_name="${PV_CONFIG_NAME:-default}"
   local pv_split="${PV_SPLIT:-train}"
   local pv_max_samples="${PV_MAX_SAMPLES:-512}"
   local pv_feature_model_name="${PV_FEATURE_MODEL_NAME:-openai/clip-vit-base-patch32}"
