@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 from pathlib import Path
+import random
 
 import torch
 from torch.optim import AdamW
@@ -21,6 +23,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train multimodal adapters/projectors on top of a Hugging Face LLM.")
     parser.add_argument("--model-name", default=DEFAULT_MODEL_NAME)
     parser.add_argument("--train-jsonl", required=True)
+    parser.add_argument("--val-jsonl", default=None)
+    parser.add_argument("--val-split-ratio", type=float, default=0.1)
+    parser.add_argument("--val-split-seed", type=int, default=42)
     parser.add_argument("--output-dir", default="outputs/adapter_training")
     parser.add_argument("--root-dir", default=None)
     parser.add_argument("--crop-image-dim", type=int, default=0)
@@ -126,6 +131,94 @@ def move_batch_to_device(batch: dict[str, torch.Tensor | None], device: str) -> 
     return moved
 
 
+def load_jsonl_lines(path: Path) -> list[str]:
+    with path.open("r", encoding="utf-8") as handle:
+        return [line.strip() for line in handle if line.strip()]
+
+
+def write_jsonl_lines(path: Path, lines: list[str]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        for line in lines:
+            handle.write(line + "\n")
+
+
+def resolve_train_val_paths(args: argparse.Namespace, output_dir: Path) -> tuple[Path, Path | None]:
+    train_path = Path(args.train_jsonl)
+
+    if args.val_jsonl:
+        return train_path, Path(args.val_jsonl)
+
+    if args.val_split_ratio <= 0:
+        return train_path, None
+
+    if args.val_split_ratio >= 1:
+        raise ValueError("--val-split-ratio must be in [0, 1).")
+
+    lines = load_jsonl_lines(train_path)
+    if len(lines) < 2:
+        print("[val] Not enough records to create a validation split; continuing without validation.")
+        return train_path, None
+
+    shuffled = list(lines)
+    random.Random(args.val_split_seed).shuffle(shuffled)
+
+    val_count = max(1, int(len(shuffled) * args.val_split_ratio))
+    val_count = min(val_count, len(shuffled) - 1)
+
+    val_lines = shuffled[:val_count]
+    train_lines = shuffled[val_count:]
+
+    split_dir = output_dir / "splits"
+    split_train_path = split_dir / "train_split.jsonl"
+    split_val_path = split_dir / "val_split.jsonl"
+
+    write_jsonl_lines(split_train_path, train_lines)
+    write_jsonl_lines(split_val_path, val_lines)
+
+    print(
+        f"[val] Created validation split at {split_val_path} "
+        f"({len(val_lines)} val / {len(train_lines)} train records)."
+    )
+    return split_train_path, split_val_path
+
+
+def evaluate_model(
+    model: AgricultureMultiInputModel,
+    loader: DataLoader,
+    device: str,
+) -> tuple[float, float]:
+    model.eval()
+    total_loss = 0.0
+    batch_count = 0
+
+    with torch.no_grad():
+        for batch in loader:
+            batch = move_batch_to_device(batch, device)
+            outputs = model(
+                input_ids=batch["input_ids"],
+                attention_mask=batch["attention_mask"],
+                labels=batch["labels"],
+                crop_image_features=batch["crop_image_features"],
+                crop_image_mask=batch["crop_image_mask"],
+                pdf_figure_features=batch["pdf_figure_features"],
+                pdf_figure_mask=batch["pdf_figure_mask"],
+                audio_features=batch["audio_features"],
+                audio_mask=batch["audio_mask"],
+            )
+            total_loss += float(outputs.loss.item())
+            batch_count += 1
+
+    model.train()
+
+    if batch_count == 0:
+        return float("nan"), float("inf")
+
+    avg_loss = total_loss / batch_count
+    perplexity = math.exp(avg_loss) if avg_loss < 20 else float("inf")
+    return avg_loss, perplexity
+
+
 def save_training_artifacts(
     model: AgricultureMultiInputModel,
     tokenizer,
@@ -163,8 +256,12 @@ def main() -> None:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    dataset = FeatureBackedMultimodalDataset(args.train_jsonl, root_dir=args.root_dir)
-    inferred_dims = dataset.infer_feature_dims()
+    train_jsonl_path, val_jsonl_path = resolve_train_val_paths(args, output_dir)
+    args.train_jsonl = str(train_jsonl_path)
+    args.val_jsonl = str(val_jsonl_path) if val_jsonl_path is not None else None
+
+    train_dataset = FeatureBackedMultimodalDataset(train_jsonl_path, root_dir=args.root_dir)
+    inferred_dims = train_dataset.infer_feature_dims()
     base_dim = next((value for value in inferred_dims.values() if value > 0), 0)
     if base_dim <= 0:
         raise ValueError("Could not infer any modality feature dimensions from the dataset.")
@@ -184,11 +281,21 @@ def main() -> None:
 
     collator = MultimodalBatchCollator(tokenizer=tokenizer, max_length=args.max_length)
     train_loader = DataLoader(
-        dataset,
+        train_dataset,
         batch_size=args.batch_size,
         shuffle=True,
         collate_fn=collator,
     )
+
+    val_loader = None
+    if val_jsonl_path is not None:
+        val_dataset = FeatureBackedMultimodalDataset(val_jsonl_path, root_dir=args.root_dir)
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=args.batch_size,
+            shuffle=False,
+            collate_fn=collator,
+        )
 
     optimizer = AdamW(
         (param for param in model.parameters() if param.requires_grad),
@@ -232,6 +339,11 @@ def main() -> None:
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
             global_step += 1
+
+        if val_loader is not None:
+            val_loss, val_ppl = evaluate_model(model, val_loader, args.device)
+            ppl_text = f"{val_ppl:.4f}" if math.isfinite(val_ppl) else "inf"
+            print(f"[val] epoch {epoch_idx + 1}/{args.epochs}: loss={val_loss:.4f}, perplexity={ppl_text}")
 
     save_training_artifacts(model, tokenizer, args, output_dir)
 

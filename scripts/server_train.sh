@@ -3,6 +3,9 @@ set -euo pipefail
 
 MODEL_NAME="${MODEL_NAME:-Qwen/Qwen2.5-0.5B-Instruct}"
 TRAIN_JSONL="${TRAIN_JSONL:-data/processed/train.jsonl}"
+VAL_JSONL="${VAL_JSONL:-}"
+VAL_SPLIT_RATIO="${VAL_SPLIT_RATIO:-0.1}"
+VAL_SPLIT_SEED="${VAL_SPLIT_SEED:-42}"
 ROOT_DIR="${ROOT_DIR:-}"
 OUTPUT_DIR="${OUTPUT_DIR:-outputs/adapter_training}"
 
@@ -30,15 +33,25 @@ EXTRA_ARGS=()
 if [[ -n "${ROOT_DIR}" ]]; then
   EXTRA_ARGS+=(--root-dir "${ROOT_DIR}")
 fi
+if [[ -n "${VAL_JSONL}" ]]; then
+  EXTRA_ARGS+=(--val-jsonl "${VAL_JSONL}")
+fi
 
 echo "[train] model=${MODEL_NAME}"
 echo "[train] train_jsonl=${TRAIN_JSONL}"
+if [[ -n "${VAL_JSONL}" ]]; then
+  echo "[train] val_jsonl=${VAL_JSONL}"
+else
+  echo "[train] val_split_ratio=${VAL_SPLIT_RATIO}"
+fi
 echo "[train] output_dir=${OUTPUT_DIR}"
 echo "[train] device=${DEVICE}"
 
 python -m agri_mllm.training.train_adapters \
   --model-name "${MODEL_NAME}" \
   --train-jsonl "${TRAIN_JSONL}" \
+  --val-split-ratio "${VAL_SPLIT_RATIO}" \
+  --val-split-seed "${VAL_SPLIT_SEED}" \
   --output-dir "${OUTPUT_DIR}" \
   --crop-image-dim "${CROP_IMAGE_DIM}" \
   --pdf-figure-dim "${PDF_FIGURE_DIM}" \

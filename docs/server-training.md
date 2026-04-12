@@ -156,6 +156,28 @@ TORCH_DTYPE=bfloat16 \
 ./scripts/server_train.sh
 ```
 
+Validation defaults:
+- If `VAL_JSONL` is not provided, training auto-creates a split from `TRAIN_JSONL`.
+- Default split is `VAL_SPLIT_RATIO=0.1` with `VAL_SPLIT_SEED=42`.
+- End-of-epoch logs include `[val] ... loss=... perplexity=...`.
+
+Use explicit validation file:
+
+```bash
+TRAIN_JSONL=data/processed/train.jsonl \
+VAL_JSONL=data/processed/val.jsonl \
+./scripts/server_train.sh
+```
+
+Or override auto split ratio:
+
+```bash
+TRAIN_JSONL=data/processed/train.jsonl \
+VAL_SPLIT_RATIO=0.2 \
+VAL_SPLIT_SEED=123 \
+./scripts/server_train.sh
+```
+
 ## 6. Output files
 
 After training, check:
