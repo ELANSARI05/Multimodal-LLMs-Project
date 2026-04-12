@@ -159,6 +159,96 @@ prepare_custom() {
   run_training "${final_train_jsonl}"
 }
 
+prepare_web() {
+  local web_root="${WEB_ROOT:-data/web}"
+  local crop_output_root="${CROP_OUTPUT_ROOT:-data/plantvillage}"
+  local pv_config_name="${PV_CONFIG_NAME:-default}"
+  local pv_split="${PV_SPLIT:-train}"
+  local pv_max_samples="${PV_MAX_SAMPLES:-512}"
+  local pv_feature_model_name="${PV_FEATURE_MODEL_NAME:-openai/clip-vit-base-patch32}"
+  local pv_feature_batch_size="${PV_FEATURE_BATCH_SIZE:-8}"
+
+  local audio_raw_dir="${AUDIO_RAW_DIR:-${web_root}/audio_raw}"
+  local audio_feature_dir="${AUDIO_FEATURE_DIR:-data/processed/audio_features}"
+  local audio_dataset_name="${AUDIO_DATASET_NAME:-google/fleurs}"
+  local audio_dataset_config="${AUDIO_DATASET_CONFIG:-en_us}"
+  local audio_split="${AUDIO_SPLIT:-train}"
+  local audio_max_samples="${AUDIO_MAX_SAMPLES:-128}"
+
+  local pdf_raw_dir="${PDF_RAW_DIR:-${web_root}/papers_raw}"
+  local figure_image_dir="${PDF_FIGURE_IMAGE_DIR:-data/interim/extracted_figures}"
+  local pdf_feature_dir="${PDF_FEATURE_DIR:-data/processed/pdf_figure_features}"
+  local pdf_metadata_jsonl="${PDF_METADATA_JSONL:-${web_root}/paper_metadata.jsonl}"
+  local pdf_annotations_jsonl="${PDF_ANNOTATIONS_JSONL:-${web_root}/pdf_annotations.jsonl}"
+  local pdf_queries="${PDF_QUERIES:-plant disease crop agriculture leaf}"
+  local pdf_max_pdfs="${PDF_MAX_PDFS:-24}"
+
+  local audio_annotations_jsonl="${AUDIO_ANNOTATIONS_JSONL:-${web_root}/audio_annotations.jsonl}"
+  local crop_annotations_jsonl="${crop_output_root}/train.jsonl"
+  local merged_annotations_jsonl="${web_root}/merged_annotations.jsonl"
+  local final_train_jsonl="${TRAIN_JSONL:-data/processed/train.jsonl}"
+
+  echo "[pipeline] preparing PlantVillage crop-image data"
+  "${PYTHON_BIN}" scripts/prepare_plantvillage_training.py \
+    --output-root "${crop_output_root}" \
+    --config-name "${pv_config_name}" \
+    --split "${pv_split}" \
+    --max-samples "${pv_max_samples}" \
+    --model-name "${pv_feature_model_name}" \
+    --batch-size "${pv_feature_batch_size}" \
+    --device "${DEVICE}" \
+    --skip-training
+
+  echo "[pipeline] downloading audio dataset"
+  "${PYTHON_BIN}" scripts/download_audio_dataset.py \
+    --dataset-name "${audio_dataset_name}" \
+    --dataset-config "${audio_dataset_config}" \
+    --split "${audio_split}" \
+    --max-samples "${audio_max_samples}" \
+    --output-dir "${audio_raw_dir}" \
+    --annotations-jsonl "${audio_annotations_jsonl}"
+
+  echo "[pipeline] extracting audio features"
+  "${PYTHON_BIN}" scripts/extract_audio_features.py \
+    --input-dir "${audio_raw_dir}" \
+    --output-dir "${audio_feature_dir}" \
+    --model-name "${AUDIO_FEATURE_MODEL_NAME:-facebook/wav2vec2-base-960h}" \
+    --pooling "${AUDIO_POOLING:-mean}" \
+    --device "${DEVICE}"
+
+  echo "[pipeline] downloading PDF dataset"
+  "${PYTHON_BIN}" scripts/download_arxiv_pdfs.py \
+    --queries "${pdf_queries}" \
+    --max-pdfs "${pdf_max_pdfs}" \
+    --output-dir "${pdf_raw_dir}" \
+    --metadata-jsonl "${pdf_metadata_jsonl}"
+
+  echo "[pipeline] extracting PDF figure features"
+  "${PYTHON_BIN}" scripts/extract_pdf_figure_features.py \
+    --pdf-dir "${pdf_raw_dir}" \
+    --figure-image-dir "${figure_image_dir}" \
+    --feature-dir "${pdf_feature_dir}" \
+    --papers-metadata-path "${pdf_metadata_jsonl}" \
+    --metadata-path "${pdf_annotations_jsonl}" \
+    --model-name "${PDF_FEATURE_MODEL_NAME:-openai/clip-vit-base-patch32}" \
+    --device "${DEVICE}"
+
+  echo "[pipeline] merging annotations"
+  "${PYTHON_BIN}" scripts/merge_jsonl.py \
+    --inputs "${crop_annotations_jsonl}" "${pdf_annotations_jsonl}" "${audio_annotations_jsonl}" \
+    --output "${merged_annotations_jsonl}"
+
+  echo "[pipeline] building training manifest"
+  "${PYTHON_BIN}" scripts/build_train_manifest.py \
+    --annotations-jsonl "${merged_annotations_jsonl}" \
+    --output-jsonl "${final_train_jsonl}" \
+    --crop-feature-dir "${crop_output_root}/features" \
+    --pdf-feature-dir "${pdf_feature_dir}" \
+    --audio-feature-dir "${audio_feature_dir}"
+
+  run_training "${final_train_jsonl}"
+}
+
 echo "[pipeline] mode=${MODE}"
 echo "[pipeline] python=${PYTHON_BIN}"
 echo "[pipeline] device=${DEVICE}"
@@ -173,9 +263,12 @@ case "${MODE}" in
   custom)
     prepare_custom
     ;;
+  web)
+    prepare_web
+    ;;
   *)
     echo "[pipeline] unsupported MODE=${MODE}"
-    echo "[pipeline] supported modes: sample, plantvillage, custom"
+    echo "[pipeline] supported modes: sample, plantvillage, custom, web"
     exit 1
     ;;
 esac

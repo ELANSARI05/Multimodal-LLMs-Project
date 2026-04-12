@@ -23,6 +23,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--model-name", default="openai/clip-vit-base-patch32")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--skip-training", action="store_true")
     return parser.parse_args()
 
 
@@ -236,6 +237,10 @@ def main() -> None:
         samples = samples[: min(args.max_samples, len(samples))]
 
     print(f"Selected {len(samples)} PlantVillage samples for config '{args.config_name}' and split '{args.split}'")
+
+    if args.skip_training:
+        print(f"Wrote PlantVillage training set to {output_root}")
+        return
 
     processor = AutoProcessor.from_pretrained(args.model_name)
     model = AutoModel.from_pretrained(args.model_name).to(args.device).eval()

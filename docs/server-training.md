@@ -108,6 +108,27 @@ TRAIN_JSONL=data/processed/train.jsonl \
 ./scripts/server_prepare_and_train.sh
 ```
 
+### Web multimodal mode
+
+This mode downloads the non-image data from the web:
+- `google/fleurs` for audio prompts/transcripts,
+- arXiv PDFs for figure extraction.
+
+```bash
+MODE=web \
+PV_CONFIG_NAME=color \
+PV_MAX_SAMPLES=512 \
+AUDIO_DATASET_NAME=google/fleurs \
+AUDIO_DATASET_CONFIG=en_us \
+AUDIO_MAX_SAMPLES=128 \
+PDF_QUERIES="plant disease crop agriculture leaf" \
+PDF_MAX_PDFS=24 \
+BATCH_SIZE=2 \
+EPOCHS=1 \
+DEVICE=cuda \
+./scripts/server_prepare_and_train.sh
+```
+
 For the PlantVillage-prepared dataset, a direct command is:
 
 ```bash
