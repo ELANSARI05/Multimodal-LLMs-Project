@@ -49,6 +49,7 @@ run_training() {
   UNFREEZE_LAST_N_LAYERS="${UNFREEZE_LAST_N_LAYERS}" \
   SAVE_EVERY_STEPS="${SAVE_EVERY_STEPS}" \
   SEED="${SEED}" \
+  FOCUS_MODALITY="${FOCUS_MODALITY:-all}" \
   ./scripts/server_train.sh
 }
 

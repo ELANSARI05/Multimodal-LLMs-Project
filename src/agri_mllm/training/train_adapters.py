@@ -45,6 +45,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--unfreeze-last-n-layers", type=int, default=0)
     parser.add_argument("--save-every-steps", type=int, default=0)
     parser.add_argument("--torch-dtype", choices=["auto", "float32", "bfloat16", "float16"], default="auto")
+    parser.add_argument("--focus-modality", choices=["all", "image-text"], default="all")
     return parser.parse_args()
 
 
@@ -106,6 +107,10 @@ def build_model(
             dropout=args.dropout,
         ),
         dropout=args.dropout,
+        train_crop_image_adapter=True,
+        train_pdf_figure_adapter=args.focus_modality == "all",
+        train_audio_adapter=args.focus_modality == "all",
+        modality_order=("crop_image", "pdf_figure", "audio") if args.focus_modality == "all" else ("crop_image",),
     )
 
     model = AgricultureMultiInputModel.from_pretrained_llm(

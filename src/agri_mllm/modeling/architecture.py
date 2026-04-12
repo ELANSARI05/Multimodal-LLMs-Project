@@ -71,13 +71,15 @@ class AgricultureMultiInputModel(nn.Module):
 
     def train_adapters_only(self) -> None:
         self.freeze_backbones()
-        for module in (
-            self.crop_image_projector,
-            self.pdf_figure_projector,
-            self.audio_projector,
-            self.input_layer_norm,
-            self.modality_embeddings,
-        ):
+        modality_modules: list[nn.Module] = []
+        if self.config.train_crop_image_adapter:
+            modality_modules.append(self.crop_image_projector)
+        if self.config.train_pdf_figure_adapter:
+            modality_modules.append(self.pdf_figure_projector)
+        if self.config.train_audio_adapter:
+            modality_modules.append(self.audio_projector)
+
+        for module in (*modality_modules, self.input_layer_norm, self.modality_embeddings):
             for param in module.parameters():
                 param.requires_grad = True
 
@@ -128,12 +130,21 @@ class AgricultureMultiInputModel(nn.Module):
             "pdf_figure": pdf_figure_mask,
             "audio": audio_mask,
         }
+        enabled_by_name = {
+            "crop_image": self.config.train_crop_image_adapter,
+            "pdf_figure": self.config.train_pdf_figure_adapter,
+            "audio": self.config.train_audio_adapter,
+        }
 
         prefix_tokens: list[torch.Tensor] = []
         prefix_masks: list[torch.Tensor] = []
         prefix_token_counts: dict[str, int] = {}
 
         for modality_name in self.config.modality_order:
+            if not enabled_by_name.get(modality_name, True):
+                prefix_token_counts[modality_name] = 0
+                continue
+
             values = features_by_name[modality_name]
             if values is None:
                 prefix_token_counts[modality_name] = 0

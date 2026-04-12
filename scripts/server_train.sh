@@ -28,6 +28,7 @@ SAVE_EVERY_STEPS="${SAVE_EVERY_STEPS:-0}"
 TORCH_DTYPE="${TORCH_DTYPE:-auto}"
 DEVICE="${DEVICE:-cuda}"
 SEED="${SEED:-42}"
+FOCUS_MODALITY="${FOCUS_MODALITY:-all}"
 
 EXTRA_ARGS=()
 if [[ -n "${ROOT_DIR}" ]]; then
@@ -46,6 +47,7 @@ else
 fi
 echo "[train] output_dir=${OUTPUT_DIR}"
 echo "[train] device=${DEVICE}"
+echo "[train] focus_modality=${FOCUS_MODALITY}"
 
 python -m agri_mllm.training.train_adapters \
   --model-name "${MODEL_NAME}" \
@@ -70,4 +72,5 @@ python -m agri_mllm.training.train_adapters \
   --unfreeze-last-n-layers "${UNFREEZE_LAST_N_LAYERS}" \
   --save-every-steps "${SAVE_EVERY_STEPS}" \
   --torch-dtype "${TORCH_DTYPE}" \
+  --focus-modality "${FOCUS_MODALITY}" \
   "${EXTRA_ARGS[@]}"
