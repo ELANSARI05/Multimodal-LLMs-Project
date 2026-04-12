@@ -304,10 +304,15 @@ def main() -> None:
     )
 
     global_step = 0
+    best_val_loss = float("inf")
+    best_epoch: int | None = None
+
     for epoch_idx in range(args.epochs):
         progress = tqdm(train_loader, desc=f"epoch {epoch_idx + 1}/{args.epochs}")
         optimizer.zero_grad(set_to_none=True)
         batch_idx = 0
+        epoch_loss_sum = 0.0
+        epoch_loss_count = 0
 
         for batch_idx, batch in enumerate(progress, start=1):
             batch = move_batch_to_device(batch, args.device)
@@ -323,6 +328,10 @@ def main() -> None:
                 audio_mask=batch["audio_mask"],
             )
 
+            batch_loss = float(outputs.loss.item())
+            epoch_loss_sum += batch_loss
+            epoch_loss_count += 1
+
             loss = outputs.loss / args.grad_accum_steps
             loss.backward()
 
@@ -330,7 +339,8 @@ def main() -> None:
                 optimizer.step()
                 optimizer.zero_grad(set_to_none=True)
                 global_step += 1
-                progress.set_postfix({"loss": f"{loss.item() * args.grad_accum_steps:.4f}"})
+                running_avg_loss = epoch_loss_sum / epoch_loss_count
+                progress.set_postfix({"avg_loss": f"{running_avg_loss:.4f}"})
 
                 if args.save_every_steps > 0 and global_step % args.save_every_steps == 0:
                     save_training_artifacts(model, tokenizer, args, output_dir, step=global_step)
@@ -340,12 +350,37 @@ def main() -> None:
             optimizer.zero_grad(set_to_none=True)
             global_step += 1
 
+        epoch_avg_loss = epoch_loss_sum / max(epoch_loss_count, 1)
+        epoch_ppl = math.exp(epoch_avg_loss) if epoch_avg_loss < 20 else float("inf")
+        epoch_ppl_text = f"{epoch_ppl:.4f}" if math.isfinite(epoch_ppl) else "inf"
+        print(f"[train] epoch {epoch_idx + 1}/{args.epochs}: avg_loss={epoch_avg_loss:.4f}, perplexity={epoch_ppl_text}")
+
         if val_loader is not None:
             val_loss, val_ppl = evaluate_model(model, val_loader, args.device)
             ppl_text = f"{val_ppl:.4f}" if math.isfinite(val_ppl) else "inf"
             print(f"[val] epoch {epoch_idx + 1}/{args.epochs}: loss={val_loss:.4f}, perplexity={ppl_text}")
 
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                best_epoch = epoch_idx + 1
+                best_dir = output_dir / "best"
+                save_training_artifacts(model, tokenizer, args, best_dir)
+                with (best_dir / "best_metrics.json").open("w", encoding="utf-8") as handle:
+                    json.dump(
+                        {
+                            "best_epoch": best_epoch,
+                            "best_val_loss": best_val_loss,
+                            "best_val_perplexity": val_ppl,
+                        },
+                        handle,
+                        indent=2,
+                    )
+                print(f"[val] new best checkpoint saved at epoch {best_epoch} with val_loss={best_val_loss:.4f}")
+
     save_training_artifacts(model, tokenizer, args, output_dir)
+
+    if best_epoch is not None:
+        print(f"[val] best epoch={best_epoch}, best_val_loss={best_val_loss:.4f}, best_dir={output_dir / 'best'}")
 
 
 if __name__ == "__main__":
