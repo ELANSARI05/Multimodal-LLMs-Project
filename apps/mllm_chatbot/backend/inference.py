@@ -61,7 +61,7 @@ _AGRI_SYSTEM_PROMPT = (
 )
 
 _DEFAULT_PDF_TEXT_MAX_TOKENS = 1200
-_DEFAULT_VISUAL_MAX_NEW_TOKENS = 64
+_DEFAULT_VISUAL_MAX_NEW_TOKENS = 96
 
 
 def _env_int(name: str, default: int) -> int:
@@ -844,6 +844,35 @@ class AgriChatEngine:
 
         return False
 
+    def _cleanup_generated_text(self, text: str) -> str:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return ""
+
+        lines = cleaned.splitlines()
+        while lines:
+            tail = lines[-1].strip()
+            if re.fullmatch(r"\d+\.\s*(?:\*\*|__|[*_`]+)?", tail):
+                lines.pop()
+                continue
+            if re.fullmatch(r"[-*]\s*(?:\*\*|__|[*_`]+)?", tail):
+                lines.pop()
+                continue
+            break
+
+        cleaned = "\n".join(lines).rstrip()
+
+        trailing_tokens = ("**", "__", "```", "`", "*", "_")
+        changed = True
+        while changed and cleaned:
+            changed = False
+            for token in trailing_tokens:
+                if cleaned.endswith(token):
+                    cleaned = cleaned[: -len(token)].rstrip()
+                    changed = True
+
+        return cleaned.strip()
+
     def _infer_visual_response_shape(self, message: str) -> str:
         lowered = (message or "").lower()
 
@@ -1451,7 +1480,8 @@ class AgriChatEngine:
                 eos_token_id=self.tokenizer.eos_token_id,
             )
         generated = out[0][encoded["input_ids"].shape[1]:]
-        return self.tokenizer.decode(generated, skip_special_tokens=True).strip()
+        decoded = self.tokenizer.decode(generated, skip_special_tokens=True).strip()
+        return self._cleanup_generated_text(decoded)
 
     def _generate_multimodal(
         self,
@@ -1492,7 +1522,7 @@ class AgriChatEngine:
         generated = out[0][input_len:]
         decoded = self.tokenizer.decode(generated, skip_special_tokens=True).strip()
         if not self._looks_degenerate(decoded):
-            return decoded
+            return self._cleanup_generated_text(decoded)
 
         with torch.inference_mode():
             retry = self.multimodal_model.llm.generate(
@@ -1505,7 +1535,9 @@ class AgriChatEngine:
             )
         retry_generated = retry[0][input_len:]
         retried = self.tokenizer.decode(retry_generated, skip_special_tokens=True).strip()
-        return retried if not self._looks_degenerate(retried) else decoded
+        if not self._looks_degenerate(retried):
+            return self._cleanup_generated_text(retried)
+        return self._cleanup_generated_text(decoded)
 
     def chat(
         self,

@@ -1078,18 +1078,27 @@
 
     let bubbleInner = '';
 
+    const escapeHTML = (value) => String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/\"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
+    const formatText = (value) => escapeHTML(value).replace(/\n/g, '<br>');
+
     if (role === 'user' && meta.imageURL) {
       bubbleInner += `<div class="bubble-img"><img src="${meta.imageURL}" alt="attached image"/></div>`;
     }
 
-    bubbleInner += text.replace(/\n/g, '<br>');
+    bubbleInner += formatText(text);
 
     if (meta.transcript) {
-      bubbleInner += `<div class="transcript-box"><div class="transcript-label">Audio transcript</div><div class="transcript-text">${meta.transcript}</div></div>`;
+      bubbleInner += `<div class="transcript-box"><div class="transcript-label">Audio transcript</div><div class="transcript-text">${formatText(meta.transcript)}</div></div>`;
     }
 
     if (meta.infoBox) {
-      bubbleInner += `<div class="info-box">${meta.infoBox}</div>`;
+      bubbleInner += `<div class="info-box">${formatText(meta.infoBox)}</div>`;
     }
 
     const modalities = meta.modalities || ['text'];

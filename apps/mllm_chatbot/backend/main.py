@@ -61,7 +61,7 @@ engine = AgriChatEngine(
     model_name=os.getenv("MODEL_NAME", "Qwen/Qwen2.5-0.5B-Instruct"),
     adapter_dir=os.getenv("ADAPTER_DIR", str(DEFAULT_ADAPTER_DIR) if DEFAULT_ADAPTER_DIR.exists() else ""),
     device=os.getenv("DEVICE", "cuda"),
-    max_new_tokens=int(os.getenv("MAX_NEW_TOKENS", "96")),
+    max_new_tokens=int(os.getenv("MAX_NEW_TOKENS", "192")),
 )
 
 # Dedicated single-thread executor for inference.
