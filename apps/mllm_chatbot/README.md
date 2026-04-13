@@ -33,8 +33,8 @@ pip install -e .
 
 ```bash
 export MODEL_NAME="Qwen/Qwen2.5-0.5B-Instruct"
-export ADAPTER_DIR="outputs/qwen_agri_lora"
-export DEVICE="cuda"
+export ADAPTER_DIR="content/HopefullyItWorks/checkpoints"
+export DEVICE="cpu"
 export GROQ_API_KEY="YOUR_GROQ_API_KEY"
 ```
 
@@ -59,6 +59,7 @@ streamlit run apps/mllm_chatbot/frontend/app.py
 ## Notes
 
 - If `ADAPTER_DIR` points to a PEFT LoRA folder (for example `outputs/qwen_agri_lora`), backend loads the fine-tuned text adapter.
+- If `ADAPTER_DIR` points to a visual bundle folder containing `projector_stage*.pt` and `visual_lora_best/`, backend loads visual projectors + visual LoRA for image/PDF reasoning.
 - If `ADAPTER_DIR` points to a multimodal adapter folder containing `adapter_state.pt`, backend loads multimodal projectors.
 - If `ADAPTER_DIR` is empty or invalid, backend runs base text-only LLM mode.
 - If audio is uploaded, backend calls Groq Whisper transcription API and injects transcript into the text prompt.

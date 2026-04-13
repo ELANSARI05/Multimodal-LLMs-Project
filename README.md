@@ -200,3 +200,46 @@ AUDIO_INPUT_DIR=data/raw/audio \
 TRAIN_JSONL=data/processed/train.jsonl \
 ./scripts/server_prepare_and_train.sh
 ```
+
+## One-file Colab fine-tuning (agriculture text QA)
+
+If you upload this project as a zip to Colab, you can run one Python file that:
+- installs missing fine-tuning dependencies,
+- downloads public agriculture QA datasets,
+- builds a merged JSONL,
+- trains LoRA adapters on top of `Qwen/Qwen2.5-0.5B-Instruct`.
+
+Run from the project root in Colab:
+
+```bash
+python scripts/colab_finetune_agri.py
+```
+
+This default is tuned for a fast run (about 1 hour on a Colab T4 in most cases):
+- one dataset (`KisanVaani/agriculture-qa-english-only`),
+- capped samples (`--max-samples 8000`),
+- capped training steps (`--max-steps 450`),
+- no validation split by default (`--val-split 0`).
+
+Recommended authenticated run (avoids slow HF unauthenticated throttling):
+
+```bash
+export HF_TOKEN="your_hf_token"
+python scripts/colab_finetune_agri.py
+```
+
+To train on all three agriculture datasets (slower):
+
+```bash
+python scripts/colab_finetune_agri.py --include-extra-datasets --max-samples 0 --max-steps 0 --val-split 0.05
+```
+
+Optional lighter run for faster experiments:
+
+```bash
+python scripts/colab_finetune_agri.py --max-samples 4000 --max-steps 250
+```
+
+Artifacts are saved to:
+- `outputs/qwen_agri_lora/`
+- `data/processed/agri_train.jsonl`

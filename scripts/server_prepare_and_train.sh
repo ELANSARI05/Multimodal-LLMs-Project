@@ -21,6 +21,9 @@ UNFREEZE_LAST_N_LAYERS="${UNFREEZE_LAST_N_LAYERS:-0}"
 SAVE_EVERY_STEPS="${SAVE_EVERY_STEPS:-0}"
 SEED="${SEED:-42}"
 OUTPUT_DIR="${OUTPUT_DIR:-outputs/adapter_training}"
+TRAIN_CROP_IMAGE_ADAPTER="${TRAIN_CROP_IMAGE_ADAPTER:-1}"
+TRAIN_PDF_FIGURE_ADAPTER="${TRAIN_PDF_FIGURE_ADAPTER:-1}"
+TRAIN_AUDIO_ADAPTER="${TRAIN_AUDIO_ADAPTER:-1}"
 
 TRAIN_JSONL="${TRAIN_JSONL:-}"
 ROOT_DIR="${ROOT_DIR:-}"
@@ -50,6 +53,9 @@ run_training() {
   SAVE_EVERY_STEPS="${SAVE_EVERY_STEPS}" \
   SEED="${SEED}" \
   FOCUS_MODALITY="${FOCUS_MODALITY:-all}" \
+  TRAIN_CROP_IMAGE_ADAPTER="${TRAIN_CROP_IMAGE_ADAPTER}" \
+  TRAIN_PDF_FIGURE_ADAPTER="${TRAIN_PDF_FIGURE_ADAPTER}" \
+  TRAIN_AUDIO_ADAPTER="${TRAIN_AUDIO_ADAPTER}" \
   ./scripts/server_train.sh
 }
 
@@ -170,11 +176,17 @@ prepare_web() {
   local pv_feature_batch_size="${PV_FEATURE_BATCH_SIZE:-8}"
 
   local audio_raw_dir="${AUDIO_RAW_DIR:-${web_root}/audio_raw}"
+  local audio_as_text="${AUDIO_AS_TEXT:-0}"
   local audio_feature_dir="${AUDIO_FEATURE_DIR:-data/processed/audio_features}"
   local audio_dataset_name="${AUDIO_DATASET_NAME:-google/fleurs}"
   local audio_dataset_config="${AUDIO_DATASET_CONFIG:-en_us}"
   local audio_split="${AUDIO_SPLIT:-train}"
   local audio_max_samples="${AUDIO_MAX_SAMPLES:-128}"
+  local audio_stt_annotations_jsonl="${AUDIO_STT_ANNOTATIONS_JSONL:-${web_root}/audio_stt_annotations.jsonl}"
+  local audio_stt_model="${AUDIO_STT_MODEL:-whisper-large-v3-turbo}"
+  local audio_stt_language="${AUDIO_STT_LANGUAGE:-}"
+  local audio_stt_prompt="${AUDIO_STT_PROMPT:-Transcribe the spoken agricultural audio.}"
+  local include_audio_text_in_train="${INCLUDE_AUDIO_TEXT_IN_TRAIN:-0}"
 
   local pdf_raw_dir="${PDF_RAW_DIR:-${web_root}/papers_raw}"
   local figure_image_dir="${PDF_FIGURE_IMAGE_DIR:-data/interim/extracted_figures}"
@@ -185,6 +197,7 @@ prepare_web() {
   local pdf_max_pdfs="${PDF_MAX_PDFS:-24}"
 
   local audio_annotations_jsonl="${AUDIO_ANNOTATIONS_JSONL:-${web_root}/audio_annotations.jsonl}"
+  local audio_annotations_for_merge="${audio_annotations_jsonl}"
   local crop_annotations_jsonl="${crop_output_root}/train.jsonl"
   local merged_annotations_jsonl="${web_root}/merged_annotations.jsonl"
   local final_train_jsonl="${TRAIN_JSONL:-data/processed/train.jsonl}"
@@ -209,13 +222,26 @@ prepare_web() {
     --output-dir "${audio_raw_dir}" \
     --annotations-jsonl "${audio_annotations_jsonl}"
 
-  echo "[pipeline] extracting audio features"
-  "${PYTHON_BIN}" scripts/extract_audio_features.py \
-    --input-dir "${audio_raw_dir}" \
-    --output-dir "${audio_feature_dir}" \
-    --model-name "${AUDIO_FEATURE_MODEL_NAME:-facebook/wav2vec2-base-960h}" \
-    --pooling "${AUDIO_POOLING:-mean}" \
-    --device "${DEVICE}"
+  if [[ "${audio_as_text}" == "1" ]]; then
+    echo "[pipeline] transcribing audio with Groq Whisper (text-only audio mode)"
+    "${PYTHON_BIN}" scripts/transcribe_audio_groq.py \
+      --input-dir "${audio_raw_dir}" \
+      --output-jsonl "${audio_stt_annotations_jsonl}" \
+      --model "${audio_stt_model}" \
+      --language "${audio_stt_language}" \
+      --prompt "${audio_stt_prompt}"
+
+    audio_annotations_for_merge="${audio_stt_annotations_jsonl}"
+    TRAIN_AUDIO_ADAPTER=0
+  else
+    echo "[pipeline] extracting audio features"
+    "${PYTHON_BIN}" scripts/extract_audio_features.py \
+      --input-dir "${audio_raw_dir}" \
+      --output-dir "${audio_feature_dir}" \
+      --model-name "${AUDIO_FEATURE_MODEL_NAME:-facebook/wav2vec2-base-960h}" \
+      --pooling "${AUDIO_POOLING:-mean}" \
+      --device "${DEVICE}"
+  fi
 
   echo "[pipeline] downloading PDF dataset"
   "${PYTHON_BIN}" scripts/download_arxiv_pdfs.py \
@@ -235,17 +261,25 @@ prepare_web() {
     --device "${DEVICE}"
 
   echo "[pipeline] merging annotations"
+  local merge_inputs=("${crop_annotations_jsonl}" "${pdf_annotations_jsonl}")
+  if [[ "${audio_as_text}" != "1" || "${include_audio_text_in_train}" == "1" ]]; then
+    merge_inputs+=("${audio_annotations_for_merge}")
+  fi
   "${PYTHON_BIN}" scripts/merge_jsonl.py \
-    --inputs "${crop_annotations_jsonl}" "${pdf_annotations_jsonl}" "${audio_annotations_jsonl}" \
+    --inputs "${merge_inputs[@]}" \
     --output "${merged_annotations_jsonl}"
 
   echo "[pipeline] building training manifest"
-  "${PYTHON_BIN}" scripts/build_train_manifest.py \
-    --annotations-jsonl "${merged_annotations_jsonl}" \
-    --output-jsonl "${final_train_jsonl}" \
-    --crop-feature-dir "${crop_output_root}/features" \
-    --pdf-feature-dir "${pdf_feature_dir}" \
-    --audio-feature-dir "${audio_feature_dir}"
+  local manifest_args=(
+    --annotations-jsonl "${merged_annotations_jsonl}"
+    --output-jsonl "${final_train_jsonl}"
+    --crop-feature-dir "${crop_output_root}/features"
+    --pdf-feature-dir "${pdf_feature_dir}"
+  )
+  if [[ "${audio_as_text}" != "1" ]]; then
+    manifest_args+=(--audio-feature-dir "${audio_feature_dir}")
+  fi
+  "${PYTHON_BIN}" scripts/build_train_manifest.py "${manifest_args[@]}"
 
   run_training "${final_train_jsonl}"
 }

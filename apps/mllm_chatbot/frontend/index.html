@@ -1160,7 +1160,16 @@
 
     try {
       const res = await fetch(API_URL, { method: 'POST', body: fd });
-      if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+      if (!res.ok) {
+        let detail = '';
+        try {
+          const errData = await res.json();
+          detail = errData.detail ? ` - ${errData.detail}` : '';
+        } catch (_err) {
+          detail = '';
+        }
+        throw new Error(`HTTP ${res.status}: ${res.statusText}${detail}`);
+      }
 
       const data = await res.json();
 

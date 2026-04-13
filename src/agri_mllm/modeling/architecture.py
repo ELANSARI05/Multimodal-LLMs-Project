@@ -71,15 +71,19 @@ class AgricultureMultiInputModel(nn.Module):
 
     def train_adapters_only(self) -> None:
         self.freeze_backbones()
-        modality_modules: list[nn.Module] = []
-        if self.config.train_crop_image_adapter:
-            modality_modules.append(self.crop_image_projector)
-        if self.config.train_pdf_figure_adapter:
-            modality_modules.append(self.pdf_figure_projector)
-        if self.config.train_audio_adapter:
-            modality_modules.append(self.audio_projector)
+        trainable_modules: list[nn.Module] = [
+            self.input_layer_norm,
+            self.modality_embeddings,
+        ]
 
-        for module in (*modality_modules, self.input_layer_norm, self.modality_embeddings):
+        if self.config.train_crop_image_adapter:
+            trainable_modules.append(self.crop_image_projector)
+        if self.config.train_pdf_figure_adapter:
+            trainable_modules.append(self.pdf_figure_projector)
+        if self.config.train_audio_adapter:
+            trainable_modules.append(self.audio_projector)
+
+        for module in trainable_modules:
             for param in module.parameters():
                 param.requires_grad = True
 

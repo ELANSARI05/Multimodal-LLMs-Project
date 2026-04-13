@@ -46,6 +46,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--save-every-steps", type=int, default=0)
     parser.add_argument("--torch-dtype", choices=["auto", "float32", "bfloat16", "float16"], default="auto")
     parser.add_argument("--focus-modality", choices=["all", "image-text"], default="all")
+    parser.add_argument("--train-crop-image-adapter", type=int, choices=[0, 1], default=None)
+    parser.add_argument("--train-pdf-figure-adapter", type=int, choices=[0, 1], default=None)
+    parser.add_argument("--train-audio-adapter", type=int, choices=[0, 1], default=None)
     return parser.parse_args()
 
 
@@ -83,6 +86,31 @@ def build_model(
         else:
             tokenizer.add_special_tokens({"pad_token": "<|pad|>"})
 
+    if args.focus_modality == "image-text":
+        default_train_crop = True
+        default_train_pdf = False
+        default_train_audio = False
+    else:
+        default_train_crop = True
+        default_train_pdf = True
+        default_train_audio = True
+
+    train_crop = default_train_crop if args.train_crop_image_adapter is None else bool(args.train_crop_image_adapter)
+    train_pdf = default_train_pdf if args.train_pdf_figure_adapter is None else bool(args.train_pdf_figure_adapter)
+    train_audio = default_train_audio if args.train_audio_adapter is None else bool(args.train_audio_adapter)
+
+    modality_order = tuple(
+        name
+        for name, enabled in (
+            ("crop_image", train_crop),
+            ("pdf_figure", train_pdf),
+            ("audio", train_audio),
+        )
+        if enabled
+    )
+    if not modality_order:
+        modality_order = ("crop_image",)
+
     multimodal_config = AgricultureModelConfig(
         llm_hidden_size=hidden_size,
         crop_image=ProjectorConfig(
@@ -107,10 +135,10 @@ def build_model(
             dropout=args.dropout,
         ),
         dropout=args.dropout,
-        train_crop_image_adapter=True,
-        train_pdf_figure_adapter=args.focus_modality == "all",
-        train_audio_adapter=args.focus_modality == "all",
-        modality_order=("crop_image", "pdf_figure", "audio") if args.focus_modality == "all" else ("crop_image",),
+            train_crop_image_adapter=train_crop,
+            train_pdf_figure_adapter=train_pdf,
+            train_audio_adapter=train_audio,
+            modality_order=modality_order,
     )
 
     model = AgricultureMultiInputModel.from_pretrained_llm(

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+from functools import partial
 from pathlib import Path
 from typing import Annotated
 
@@ -36,12 +38,21 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# AgriChatEngine loads all models at startup (including eager warm-up of
+# auxiliaries). This happens once — no loading penalty on any request.
 engine = AgriChatEngine(
     model_name=os.getenv("MODEL_NAME", "Qwen/Qwen2.5-0.5B-Instruct"),
     adapter_dir=os.getenv("ADAPTER_DIR", ""),
     device=os.getenv("DEVICE", "cuda"),
-    max_new_tokens=int(os.getenv("MAX_NEW_TOKENS", "160")),
+    max_new_tokens=int(os.getenv("MAX_NEW_TOKENS", "96")),
 )
+
+# Dedicated single-thread executor for inference.
+# Using a 1-worker ThreadPoolExecutor (not asyncio's default pool) ensures
+# that GPU/CPU-bound generation never competes with other workers for CUDA
+# context — PyTorch is not thread-safe across multiple concurrent calls to
+# the same model.  One request at a time is processed; others queue.
+_inference_executor = __import__("concurrent.futures", fromlist=["ThreadPoolExecutor"]).ThreadPoolExecutor(max_workers=1)
 
 
 @app.get("/", include_in_schema=False, response_model=None)
@@ -64,25 +75,38 @@ async def chat(
     pdf: Annotated[UploadFile | None, File()] = None,
     audio: Annotated[UploadFile | None, File()] = None,
 ) -> dict[str, object]:
-    try:
-        image_bytes = await image.read() if image is not None else None
-        pdf_bytes = await pdf.read() if pdf is not None else None
-        audio_bytes = await audio.read() if audio is not None else None
-        audio_filename = audio.filename if audio is not None and audio.filename else "audio.wav"
+    # Read uploads asynchronously (non-blocking I/O)
+    image_bytes = await image.read() if image is not None else None
+    pdf_bytes   = await pdf.read()   if pdf   is not None else None
+    audio_bytes = await audio.read() if audio is not None else None
+    audio_filename = (audio.filename if audio is not None and audio.filename else "audio.wav")
 
-        history = _parse_history(history_json)
-        result = engine.chat(
-            message=message,
-            history=history,
-            image_bytes=image_bytes,
-            pdf_bytes=pdf_bytes,
-            audio_bytes=audio_bytes,
-            audio_filename=audio_filename,
+    history = _parse_history(history_json)
+
+    # engine.chat() is synchronous and CPU/GPU-bound.
+    # Running it directly inside an async def would block FastAPI's event loop,
+    # freezing all other pending requests for the entire generation duration.
+    # We offload it to a dedicated ThreadPoolExecutor so the event loop stays
+    # free to handle health checks, new connections, etc.
+    loop = asyncio.get_event_loop()
+    try:
+        result = await loop.run_in_executor(
+            _inference_executor,
+            partial(
+                engine.chat,
+                message=message,
+                history=history,
+                image_bytes=image_bytes,
+                pdf_bytes=pdf_bytes,
+                audio_bytes=audio_bytes,
+                audio_filename=audio_filename,
+            ),
         )
-        return {
-            "answer": result.answer,
-            "transcript": result.transcript,
-            "used_modalities": result.used_modalities,
-        }
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    return {
+        "answer": result.answer,
+        "transcript": result.transcript,
+        "used_modalities": result.used_modalities,
+    }

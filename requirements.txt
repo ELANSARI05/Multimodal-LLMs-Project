@@ -7,3 +7,4 @@ PyMuPDF>=1.24.0
 librosa>=0.10.2
 soundfile>=0.12.1
 huggingface_hub>=0.24.0
+requests>=2.32.0

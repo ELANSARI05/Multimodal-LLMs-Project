@@ -29,6 +29,10 @@ TORCH_DTYPE="${TORCH_DTYPE:-auto}"
 DEVICE="${DEVICE:-cuda}"
 SEED="${SEED:-42}"
 FOCUS_MODALITY="${FOCUS_MODALITY:-all}"
+TRAIN_CROP_IMAGE_ADAPTER="${TRAIN_CROP_IMAGE_ADAPTER:-1}"
+TRAIN_PDF_FIGURE_ADAPTER="${TRAIN_PDF_FIGURE_ADAPTER:-1}"
+TRAIN_AUDIO_ADAPTER="${TRAIN_AUDIO_ADAPTER:-1}"
+FOCUS_MODALITY="${FOCUS_MODALITY:-all}"
 
 EXTRA_ARGS=()
 if [[ -n "${ROOT_DIR}" ]]; then
@@ -48,6 +52,9 @@ fi
 echo "[train] output_dir=${OUTPUT_DIR}"
 echo "[train] device=${DEVICE}"
 echo "[train] focus_modality=${FOCUS_MODALITY}"
+echo "[train] train_crop_image_adapter=${TRAIN_CROP_IMAGE_ADAPTER}"
+echo "[train] train_pdf_figure_adapter=${TRAIN_PDF_FIGURE_ADAPTER}"
+echo "[train] train_audio_adapter=${TRAIN_AUDIO_ADAPTER}"
 
 python -m agri_mllm.training.train_adapters \
   --model-name "${MODEL_NAME}" \
@@ -73,4 +80,7 @@ python -m agri_mllm.training.train_adapters \
   --save-every-steps "${SAVE_EVERY_STEPS}" \
   --torch-dtype "${TORCH_DTYPE}" \
   --focus-modality "${FOCUS_MODALITY}" \
+  --train-crop-image-adapter "${TRAIN_CROP_IMAGE_ADAPTER}" \
+  --train-pdf-figure-adapter "${TRAIN_PDF_FIGURE_ADAPTER}" \
+  --train-audio-adapter "${TRAIN_AUDIO_ADAPTER}" \
   "${EXTRA_ARGS[@]}"
