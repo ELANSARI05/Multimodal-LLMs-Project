@@ -15,6 +15,7 @@ st.set_page_config(
 )
 
 API_URL = os.getenv("CHAT_API_URL", "http://127.0.0.1:8000/chat")
+PDF_MAX_FILE_SIZE_BYTES = int(os.getenv("CHAT_PDF_MAX_FILE_SIZE_BYTES", str(5 * 1024 * 1024)))
 # Connection timeout (s) + read timeout (s).
 # Connect fast; allow up to 3 min for generation on slow hardware.
 _TIMEOUT = (5, 180)
@@ -87,7 +88,12 @@ if text and not st.session_state.pending:
     if image_file is not None:
         files["image"] = (image_file.name, image_file.getvalue(), image_file.type or "application/octet-stream")
     if pdf_file is not None:
-        files["pdf"] = (pdf_file.name, pdf_file.getvalue(), pdf_file.type or "application/pdf")
+        pdf_bytes = pdf_file.getvalue()
+        if len(pdf_bytes) > PDF_MAX_FILE_SIZE_BYTES:
+            st.session_state.pending = False
+            st.error(f"PDF is too large. Maximum allowed size is {PDF_MAX_FILE_SIZE_BYTES / (1024 * 1024):.1f} MB.")
+            st.stop()
+        files["pdf"] = (pdf_file.name, pdf_bytes, pdf_file.type or "application/pdf")
     if audio_file is not None:
         files["audio"] = (audio_file.name, audio_file.getvalue(), audio_file.type or "application/octet-stream")
 

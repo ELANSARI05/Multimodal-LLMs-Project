@@ -12,9 +12,26 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 
 from .inference import AgriChatEngine
+from .pdf_text import DEFAULT_PDF_MAX_FILE_SIZE_BYTES
 
 
 FRONTEND_HTML = Path(__file__).resolve().parents[1] / "frontend" / "index.html"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+PDF_MAX_FILE_SIZE_BYTES = _env_int("PDF_MAX_FILE_SIZE_BYTES", DEFAULT_PDF_MAX_FILE_SIZE_BYTES)
+DEFAULT_ADAPTER_DIR = REPO_ROOT / "checkpoints"
 
 
 def _parse_history(history_json: str | None) -> list[dict[str, str]]:
@@ -42,7 +59,7 @@ app.add_middleware(
 # auxiliaries). This happens once — no loading penalty on any request.
 engine = AgriChatEngine(
     model_name=os.getenv("MODEL_NAME", "Qwen/Qwen2.5-0.5B-Instruct"),
-    adapter_dir=os.getenv("ADAPTER_DIR", ""),
+    adapter_dir=os.getenv("ADAPTER_DIR", str(DEFAULT_ADAPTER_DIR) if DEFAULT_ADAPTER_DIR.exists() else ""),
     device=os.getenv("DEVICE", "cuda"),
     max_new_tokens=int(os.getenv("MAX_NEW_TOKENS", "96")),
 )
@@ -63,8 +80,12 @@ def home():
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health() -> dict[str, object]:
+    return {
+        "status": "ok",
+        "pdf_max_file_size_bytes": PDF_MAX_FILE_SIZE_BYTES,
+        "adapter_dir": os.getenv("ADAPTER_DIR", str(DEFAULT_ADAPTER_DIR) if DEFAULT_ADAPTER_DIR.exists() else ""),
+    }
 
 
 @app.post("/chat")
@@ -80,6 +101,10 @@ async def chat(
     pdf_bytes   = await pdf.read()   if pdf   is not None else None
     audio_bytes = await audio.read() if audio is not None else None
     audio_filename = (audio.filename if audio is not None and audio.filename else "audio.wav")
+
+    if pdf_bytes is not None and len(pdf_bytes) > PDF_MAX_FILE_SIZE_BYTES:
+        limit_mb = PDF_MAX_FILE_SIZE_BYTES / (1024 * 1024)
+        raise HTTPException(status_code=413, detail=f"PDF is too large. Maximum allowed size is {limit_mb:.1f} MB.")
 
     history = _parse_history(history_json)
 
@@ -102,6 +127,8 @@ async def chat(
                 audio_filename=audio_filename,
             ),
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=str(exc)) from exc
 

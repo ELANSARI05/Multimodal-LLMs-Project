@@ -578,6 +578,7 @@
   .mod-badge.text  { background: rgba(61,168,107,0.12); color: var(--accent-lt); }
   .mod-badge.image { background: rgba(158,128,85,0.15); color: var(--earth-200); }
   .mod-badge.pdf   { background: rgba(204,80,60,0.12); color: #f09888; }
+  .mod-badge.pdf_text { background: rgba(204,80,60,0.18); color: #ffc3b8; }
   .mod-badge.audio { background: rgba(42,136,204,0.12); color: var(--sky-200); }
 
   .msg-group.user .msg-meta { justify-content: flex-end; }
@@ -940,16 +941,24 @@
 
 <script>
   const API_URL = `${window.location.origin}/chat`;
+  const DEFAULT_PDF_MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024;
   let history = [];
   let sessionCount = 1;
   let attachments = { image: null, pdf: null, audio: null };
+  let pdfMaxFileSizeBytes = DEFAULT_PDF_MAX_FILE_SIZE_BYTES;
 
   document.getElementById('api-url').textContent = API_URL;
 
   async function checkBackend() {
     try {
       const res = await fetch(`${window.location.origin}/health`, { method: 'GET' });
-      document.getElementById('backend-status').textContent = res.ok ? 'Backend connected' : 'Backend unavailable';
+      if (!res.ok) {
+        document.getElementById('backend-status').textContent = 'Backend unavailable';
+        return;
+      }
+      const data = await res.json();
+      pdfMaxFileSizeBytes = data.pdf_max_file_size_bytes || DEFAULT_PDF_MAX_FILE_SIZE_BYTES;
+      document.getElementById('backend-status').textContent = 'Backend connected';
     } catch (_e) {
       document.getElementById('backend-status').textContent = 'Backend unavailable';
     }
@@ -963,6 +972,13 @@
   function handleFile(type, input) {
     const file = input.files[0];
     if (!file) return;
+
+    if (type === 'pdf' && file.size > pdfMaxFileSizeBytes) {
+      input.value = '';
+      showToast(`PDF too large. Max ${(pdfMaxFileSizeBytes / (1024 * 1024)).toFixed(1)} MB`);
+      return;
+    }
+
     attachments[type] = file;
 
     const btn = document.getElementById('btn-' + type);

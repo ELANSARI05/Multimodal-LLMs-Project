@@ -1,0 +1,16 @@
+README.md
+pyproject.toml
+src/agri_mllm/__init__.py
+src/agri_mllm.egg-info/PKG-INFO
+src/agri_mllm.egg-info/SOURCES.txt
+src/agri_mllm.egg-info/dependency_links.txt
+src/agri_mllm.egg-info/requires.txt
+src/agri_mllm.egg-info/top_level.txt
+src/agri_mllm/modeling/__init__.py
+src/agri_mllm/modeling/architecture.py
+src/agri_mllm/modeling/config.py
+src/agri_mllm/modeling/projectors.py
+src/agri_mllm/modeling/types.py
+src/agri_mllm/training/__init__.py
+src/agri_mllm/training/data.py
+src/agri_mllm/training/train_adapters.py

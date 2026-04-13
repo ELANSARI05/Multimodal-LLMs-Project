@@ -10,3 +10,4 @@ logs/
 *.pth
 *.bin
 !data/processed/features/*.pt
+.env

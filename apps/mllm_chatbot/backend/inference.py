@@ -26,6 +26,12 @@ from transformers import (
 
 from agri_mllm.modeling.architecture import AgricultureMultiInputModel
 from agri_mllm.modeling.config import AgricultureModelConfig, ProjectorConfig
+from .pdf_text import (
+    DEFAULT_PDF_MAX_FILE_SIZE_BYTES,
+    DEFAULT_PDF_TEXT_MAX_CHARS,
+    DEFAULT_PDF_TEXT_MAX_PAGES,
+    extract_pdf_text,
+)
 
 
 @dataclass
@@ -54,6 +60,20 @@ _AGRI_SYSTEM_PROMPT = (
     "Give practical, concise, field-ready advice."
 )
 
+_DEFAULT_PDF_TEXT_MAX_TOKENS = 1200
+_DEFAULT_VISUAL_MAX_NEW_TOKENS = 64
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
 
 class AgriChatEngine:
     def __init__(
@@ -67,6 +87,14 @@ class AgriChatEngine:
         self.device = device
         self.max_new_tokens = max_new_tokens
         self.vision_model_name = os.getenv("VISION_MODEL_NAME", "openai/clip-vit-base-patch32")
+        self.pdf_max_file_size_bytes = _env_int("PDF_MAX_FILE_SIZE_BYTES", DEFAULT_PDF_MAX_FILE_SIZE_BYTES)
+        self.pdf_text_max_pages = _env_int("PDF_TEXT_MAX_PAGES", DEFAULT_PDF_TEXT_MAX_PAGES)
+        self.pdf_text_max_chars = _env_int("PDF_TEXT_MAX_CHARS", DEFAULT_PDF_TEXT_MAX_CHARS)
+        self.pdf_text_max_tokens = _env_int("PDF_TEXT_MAX_TOKENS", _DEFAULT_PDF_TEXT_MAX_TOKENS)
+        self.visual_max_new_tokens = _env_int(
+            "VISUAL_MAX_NEW_TOKENS",
+            min(max_new_tokens, _DEFAULT_VISUAL_MAX_NEW_TOKENS),
+        )
 
         self.tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
         if self.tokenizer.pad_token_id is None and self.tokenizer.eos_token_id is not None:
@@ -87,7 +115,7 @@ class AgriChatEngine:
         self.clip_model: CLIPModel | None = None
 
         if adapter_dir:
-            adapter_path = Path(adapter_dir)
+            adapter_path = self._resolve_adapter_path(adapter_dir)
             state_path = adapter_path / "adapter_state.pt"
             args_path = adapter_path / "training_args.json"
             peft_adapter_config = adapter_path / "adapter_config.json"
@@ -113,6 +141,17 @@ class AgriChatEngine:
 
         if self.multimodal_model is None and self.text_model is None:
             self.text_model = AutoModelForCausalLM.from_pretrained(model_name).to(self.device).eval()
+
+    def _resolve_adapter_path(self, adapter_dir: str | os.PathLike[str]) -> Path:
+        path = Path(adapter_dir)
+        if path.is_absolute():
+            return path
+
+        if path.exists():
+            return path.resolve()
+
+        repo_root = Path(__file__).resolve().parents[3]
+        return (repo_root / path).resolve()
 
     def _configure_hf_cache(self) -> None:
         if os.getenv("DISABLE_AUTO_HF_CACHE") == "1":
@@ -432,6 +471,59 @@ class AgriChatEngine:
         messages.append({"role": "user", "content": message})
         return self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
 
+    def _truncate_text_to_token_budget(self, text: str, max_tokens: int) -> tuple[str, bool]:
+        if not text or max_tokens <= 0:
+            return text, False
+
+        encoded = self.tokenizer(text, add_special_tokens=False)["input_ids"]
+        if len(encoded) <= max_tokens:
+            return text, False
+
+        truncated = self.tokenizer.decode(encoded[:max_tokens], skip_special_tokens=True).strip()
+        return truncated, True
+
+    def _extract_pdf_text_context(self, pdf_bytes: bytes) -> str:
+        extraction = extract_pdf_text(
+            pdf_bytes,
+            max_file_size_bytes=self.pdf_max_file_size_bytes,
+            max_pages=self.pdf_text_max_pages,
+            max_chars=self.pdf_text_max_chars,
+        )
+        text = extraction.text.strip()
+        if not text:
+            return ""
+
+        text, token_truncated = self._truncate_text_to_token_budget(text, self.pdf_text_max_tokens)
+
+        notes: list[str] = []
+        if extraction.pages_used and extraction.page_count and extraction.pages_used < extraction.page_count:
+            notes.append(f"first {extraction.pages_used} of {extraction.page_count} pages")
+        if extraction.truncated or token_truncated:
+            notes.append("truncated for token budget")
+
+        header = "PDF text excerpt"
+        if notes:
+            header += f" ({'; '.join(notes)})"
+
+        return f"{header}:\n{text}"
+
+    def _build_supporting_context(self, transcript: str | None, pdf_text_context: str | None) -> str:
+        sections: list[str] = []
+        if transcript:
+            sections.append(f"Audio transcript:\n{transcript.strip()}")
+        if pdf_text_context:
+            sections.append(pdf_text_context.strip())
+            sections.append(
+                "Use the PDF excerpt above when it is relevant. If the excerpt is insufficient for the answer, say so explicitly."
+            )
+        return "\n\n".join(section for section in sections if section.strip())
+
+    def _append_supporting_context(self, message: str, supporting_context: str | None) -> str:
+        base = message.strip()
+        if not supporting_context:
+            return base
+        return f"{base}\n\n{supporting_context.strip()}"
+
     def _build_visual_prompt(self, message: str, history: list[dict[str, str]] | None) -> str:
         """
         Build the visual-augmented prompt using Qwen's chat template.
@@ -473,6 +565,51 @@ class AgriChatEngine:
     def _infer_visual_intent(self, message: str) -> str:
         lowered = (message or "").lower()
 
+        severity_tokens = [
+            "how severe",
+            "severity",
+            "severe does",
+            "how bad",
+            "how advanced",
+            "affected area",
+            "extent of",
+        ]
+        evidence_tokens = [
+            "visual sign",
+            "visual signs",
+            "visible sign",
+            "visible signs",
+            "what signs",
+            "what symptoms",
+            "support this diagnosis",
+            "support the diagnosis",
+            "evidence from the image",
+            "what in the image",
+            "what supports",
+        ]
+        prevention_tokens = [
+            "prevent",
+            "prevention",
+            "next cycle",
+            "next season",
+            "avoid this again",
+            "stop this from happening",
+            "reduce recurrence",
+        ]
+        treatment_tokens = [
+            "treat",
+            "treatment",
+            "manage this",
+            "control this",
+            "what should i do",
+            "what do i do",
+            "how do i manage",
+            "how do i treat",
+            "next step",
+            "spray",
+            "fungicide",
+            "bactericide",
+        ]
         disease_tokens = [
             "disease",
             "infect",
@@ -502,10 +639,18 @@ class AgriChatEngine:
             "crop is this",
         ]
 
-        if any(token in lowered for token in disease_tokens):
-            return "disease"
         if any(token in lowered for token in crop_tokens):
             return "crop_id"
+        if any(token in lowered for token in severity_tokens):
+            return "severity"
+        if any(token in lowered for token in evidence_tokens):
+            return "evidence"
+        if any(token in lowered for token in prevention_tokens):
+            return "prevention"
+        if any(token in lowered for token in treatment_tokens):
+            return "treatment"
+        if any(token in lowered for token in disease_tokens):
+            return "disease"
         return "general"
 
     def _looks_off_topic_visual_response(self, text: str, message: str = "", intent: str | None = None) -> bool:
@@ -531,8 +676,51 @@ class AgriChatEngine:
 
         inferred_intent = intent or self._infer_visual_intent(message)
 
+        generic_refusal_markers = [
+            "without more context",
+            "without additional context",
+            "if you have additional details",
+            "i cannot provide accurate information",
+            "i can't provide accurate information",
+            "i cannot offer precise",
+            "i can't offer precise",
+            "not of a specific type",
+            "not of any particular disease",
+            "without knowing the exact nature",
+            "help in identifying the correct disease",
+            "found the image",
+        ]
+
+        visual_evidence_terms = [
+            "spot",
+            "spots",
+            "lesion",
+            "lesions",
+            "yellowing",
+            "chlorosis",
+            "necrosis",
+            "brown",
+            "black",
+            "dark",
+            "mildew",
+            "rust",
+            "blight",
+            "mosaic",
+            "curl",
+            "wilting",
+            "edge",
+            "margin",
+            "powdery",
+            "fungal",
+        ]
+
         if inferred_intent == "general":
             return False
+
+        if any(token in lowered for token in generic_refusal_markers):
+            has_visual_evidence = any(token in lowered for token in visual_evidence_terms)
+            if not has_visual_evidence:
+                return True
 
         disease_signals = [
             "leaf",
@@ -548,6 +736,11 @@ class AgriChatEngine:
             "symptom",
             "confidence",
             "uncertain",
+            "lesion",
+            "yellowing",
+            "chlorosis",
+            "necrosis",
+            "fungal",
         ]
         crop_signals = [
             "plant",
@@ -563,6 +756,63 @@ class AgriChatEngine:
             "species",
             "likely",
         ]
+        severity_signals = [
+            "severity",
+            "severe",
+            "mild",
+            "moderate",
+            "low confidence",
+            "high confidence",
+            "cannot estimate",
+            "single image",
+            "extent",
+            "affected",
+        ]
+        prevention_signals = [
+            "prevent",
+            "prevention",
+            "next cycle",
+            "next season",
+            "sanitation",
+            "rotate",
+            "rotation",
+            "resistant",
+            "airflow",
+            "irrigation",
+            "monitor",
+            "clean planting",
+            "clean seed",
+        ]
+        treatment_signals = [
+            "treat",
+            "treatment",
+            "manage",
+            "control",
+            "remove",
+            "prune",
+            "monitor",
+            "spray",
+            "fungicide",
+            "bactericide",
+            "confirm",
+        ]
+        evidence_signals = [
+            "visible",
+            "sign",
+            "signs",
+            "symptom",
+            "symptoms",
+            "spot",
+            "spots",
+            "lesion",
+            "lesions",
+            "yellowing",
+            "margin",
+            "edge",
+            "dark",
+            "brown",
+            "black",
+        ]
 
         if inferred_intent == "disease":
             has_signal = any(token in lowered for token in disease_signals)
@@ -572,38 +822,126 @@ class AgriChatEngine:
             has_signal = any(token in lowered for token in crop_signals)
             if not has_signal and len(lowered.split()) > 40:
                 return True
+        elif inferred_intent == "severity":
+            has_signal = any(token in lowered for token in severity_signals)
+            if not has_signal and len(lowered.split()) > 12:
+                return True
+        elif inferred_intent == "prevention":
+            has_signal = any(token in lowered for token in prevention_signals)
+            if not has_signal and len(lowered.split()) > 12:
+                return True
+        elif inferred_intent == "treatment":
+            has_signal = any(token in lowered for token in treatment_signals)
+            if not has_signal and len(lowered.split()) > 12:
+                return True
+        elif inferred_intent == "evidence":
+            has_signal = any(token in lowered for token in evidence_signals)
+            if not has_signal and len(lowered.split()) > 12:
+                return True
 
         if len(lowered.split()) <= 2:
             return True
 
         return False
 
-    def _build_strict_visual_prompt(self, message: str, history: list[dict[str, str]] | None, intent: str) -> str:
+    def _infer_visual_response_shape(self, message: str) -> str:
+        lowered = (message or "").lower()
+
+        if any(token in lowered for token in ["table", "tabular", "in columns"]):
+            return "table"
+        if any(token in lowered for token in ["bullet", "bullets", "checklist"]):
+            return "bullet_list"
+        if any(
+            token in lowered
+            for token in [
+                "step by step",
+                "step-by-step",
+                "steps",
+                "what should i do",
+                "what do i do",
+                "how should i",
+                "how do i treat",
+                "treatment plan",
+                "next step",
+            ]
+        ):
+            return "steps"
+        if any(token in lowered for token in ["compare", "difference", "versus", " vs ", "vs."]):
+            return "comparison"
+        if any(
+            token in lowered
+            for token in ["brief", "short", "concise", "summary", "summarize", "one sentence", "2-3 sentences"]
+        ):
+            return "brief"
+        return "natural"
+
+    def _build_visual_recovery_guidance(self, message: str, intent: str) -> str:
+        shape = self._infer_visual_response_shape(message)
+        guidance = [
+            "Answer only about the agricultural image and stay grounded in visible evidence.",
+            "If the image is not enough for a reliable answer, say 'Uncertain from image'.",
+        ]
+
         if intent == "disease":
-            strict_message = (
-                f"<image>\n{message}\n\n"
-                "Answer ONLY about the attached agricultural visual input. "
-                "If uncertain, explicitly say 'Uncertain from image'.\n"
-                "Output exactly 5 short bullet points:\n"
-                "- Crop:\n"
-                "- Visible signs:\n"
-                "- Likely issue:\n"
-                "- Confidence (low/medium/high):\n"
-                "- Next step:"
+            guidance.append(
+                "For disease questions, mention visible signs, the most likely issue, confidence, and next step only if the image supports them."
             )
         elif intent == "crop_id":
-            strict_message = (
-                f"<image>\n{message}\n\n"
-                "Identify the likely crop/plant visible in the image. "
-                "If uncertain, say 'Uncertain from image'. "
-                "Respond in 2-3 concise sentences with confidence and one alternative."
+            guidance.append(
+                "For identification questions, name the most likely crop or plant and mention uncertainty when appropriate."
             )
+        elif intent == "severity":
+            guidance.append(
+                "For severity questions, estimate severity only if supported by the image. Otherwise say severity cannot be judged reliably from a single image and explain what extra field context is needed."
+            )
+        elif intent == "evidence":
+            guidance.append(
+                "For evidence questions, describe only the visible signs that the image actually supports and avoid jumping straight to treatment or prevention."
+            )
+        elif intent == "prevention":
+            guidance.append(
+                "For prevention questions, anchor on the most likely issue from the image, then give concise next-cycle prevention advice. If the issue is uncertain, clearly say that and give only low-risk prevention steps."
+            )
+        elif intent == "treatment":
+            guidance.append(
+                "For treatment questions, mention the most likely issue only if supported by the image and keep the advice cautious when confidence is low."
+            )
+
+        if shape == "table":
+            guidance.append("Use a compact markdown table because the user asked for a table.")
+        elif shape == "bullet_list":
+            guidance.append("Use a short bullet list because the user asked for bullets.")
+        elif shape == "steps":
+            guidance.append("Use short action-oriented steps because the user asked what to do.")
+        elif shape == "comparison":
+            guidance.append("Use a brief comparison if the user is comparing possibilities.")
+        elif shape == "brief":
+            guidance.append("Keep the answer brief.")
         else:
-            strict_message = (
-                f"<image>\n{message}\n\n"
-                "Answer the user question directly using only the agricultural visual evidence in this image. "
-                "If the image does not support a reliable answer, say 'Uncertain from image' and ask for one clarifying detail."
-            )
+            guidance.append("Use the most natural format for the question; do not force a fixed template.")
+
+        return " ".join(guidance)
+
+    def _build_refocused_visual_user_message(
+        self,
+        message: str,
+        intent: str,
+        supporting_context: str | None = None,
+    ) -> str:
+        parts = [message.strip()]
+        if supporting_context:
+            parts.append(supporting_context.strip())
+        parts.append(self._build_visual_recovery_guidance(message, intent))
+        return "\n\n".join(part for part in parts if part.strip())
+
+    def _build_strict_visual_prompt(
+        self,
+        message: str,
+        history: list[dict[str, str]] | None,
+        intent: str,
+        supporting_context: str | None = None,
+    ) -> str:
+        strict_message = f"<image>\n{self._build_refocused_visual_user_message(message, intent, supporting_context)}"
         messages: list[dict[str, str]] = [
             {"role": "system", "content": _AGRI_SYSTEM_PROMPT}
         ]
@@ -672,7 +1010,7 @@ class AgriChatEngine:
         output_ids = self.nb_llm.generate(
             inputs_embeds=combined_embeds,
             attention_mask=combined_mask,
-            max_new_tokens=self.max_new_tokens,
+            max_new_tokens=self.visual_max_new_tokens,
             temperature=0.7,
             do_sample=True,
             top_p=0.9,
@@ -735,6 +1073,114 @@ class AgriChatEngine:
             ranked.append((labels[idx], float(score)))
         return ranked
 
+    def _parse_visual_match_label(self, label: str) -> dict[str, str | bool]:
+        normalized = label.strip()
+        crop = "uncertain"
+        condition = normalized
+
+        if " leaf with " in normalized:
+            crop, condition = normalized.split(" leaf with ", 1)
+        elif normalized.endswith(" leaf"):
+            crop = normalized[:-5].strip()
+            condition = "leaf symptoms"
+
+        condition = condition.replace(" symptoms", "").strip()
+
+        if normalized == "healthy green crop leaf":
+            return {
+                "crop": "uncertain",
+                "condition": "healthy leaf",
+                "family": "healthy",
+                "is_healthy": True,
+            }
+
+        family = "general"
+        if any(token in condition for token in ["blight", "rot", "mildew", "rust", "spot"]):
+            family = "fungal_or_leaf_spot"
+        elif "virus" in condition or "mosaic" in condition or "curl" in condition:
+            family = "viral"
+        elif "bacterial" in condition:
+            family = "bacterial"
+        elif "deficiency" in condition or "chlorosis" in condition:
+            family = "nutrient"
+        elif "pest" in condition or "insect" in condition:
+            family = "pest"
+
+        return {
+            "crop": crop,
+            "condition": condition,
+            "family": family,
+            "is_healthy": False,
+        }
+
+    def _prevention_guidance_for_match(self, family: str) -> list[str]:
+        if family == "viral":
+            return [
+                "start with clean seedlings or propagation material",
+                "remove infected plants early and control insect vectors",
+                "keep weeds and volunteer hosts down between cycles",
+            ]
+        if family == "bacterial":
+            return [
+                "use clean seed or transplants and avoid handling wet foliage",
+                "reduce splash spread with spacing and careful irrigation",
+                "sanitize tools and remove infected residue after harvest",
+            ]
+        if family == "nutrient":
+            return [
+                "run a soil or tissue test before the next cycle",
+                "correct the nutrient imbalance with a targeted fertilization plan",
+                "keep irrigation uniform so uptake is more consistent",
+            ]
+        if family == "pest":
+            return [
+                "scout early and often in the next cycle",
+                "remove alternate hosts and weed pressure around the crop",
+                "use an IPM plan with thresholds instead of reacting late",
+            ]
+        if family == "healthy":
+            return [
+                "keep the current sanitation and irrigation practices consistent",
+                "continue routine scouting so new symptoms are caught early",
+                "avoid unnecessary sprays unless field evidence supports them",
+            ]
+        return [
+            "remove infected residue and prune for better airflow between cycles",
+            "avoid prolonged leaf wetness and repeated overhead irrigation",
+            "start the next cycle with clean planting material and early scouting",
+        ]
+
+    def _treatment_guidance_for_match(self, family: str) -> list[str]:
+        if family == "viral":
+            return [
+                "confirm the diagnosis before treating because viral issues do not respond to fungicides",
+                "rogue clearly infected plants and focus on vector control",
+                "protect nearby healthy plants by reducing insect transmission",
+            ]
+        if family == "bacterial":
+            return [
+                "remove heavily affected tissue where practical and avoid working wet plants",
+                "reduce splash spread and follow crop-specific bactericide guidance only after confirmation",
+                "monitor nearby leaves closely because bacterial spread can accelerate after rain or irrigation splash",
+            ]
+        if family == "nutrient":
+            return [
+                "confirm the nutrient imbalance with crop and soil context",
+                "correct the likely deficiency gradually rather than over-applying inputs",
+                "recheck new growth after irrigation and feeding adjustments",
+            ]
+        if family == "pest":
+            return [
+                "confirm the pest source by checking leaf undersides and nearby plants",
+                "remove badly damaged tissue if practical and use an IPM response matched to the pest",
+                "track whether damage is increasing before escalating control measures",
+            ]
+        return [
+            "confirm the diagnosis before choosing a crop-protection product",
+            "remove badly affected tissue where practical and reduce leaf wetness",
+            "monitor new growth and use crop-specific control only after the likely issue is clearer",
+        ]
+
     def _build_visual_fallback_answer(self, images: list[Image.Image], message: str, intent: str) -> str | None:
         if not images:
             return None
@@ -767,7 +1213,122 @@ class AgriChatEngine:
         if not alternatives:
             alternatives = "none"
 
+        response_shape = self._infer_visual_response_shape(message)
+        parsed = self._parse_visual_match_label(top_label)
+        likely_condition = str(parsed["condition"])
+        likely_family = str(parsed["family"])
+        likely_issue_text = likely_condition if likely_condition != "healthy leaf" else "no obvious disease class"
+
+        if intent == "severity":
+            if response_shape == "table":
+                return (
+                    "| Item | Estimate |\n"
+                    "| --- | --- |\n"
+                    f"| Closest visual match | {top_label} |\n"
+                    f"| Match confidence | {confidence} ({top_score:.0%}) |\n"
+                    "| Severity estimate | Not reliable from a single image |\n"
+                    "| What to check next | Percent leaf area affected across multiple leaves and plants |"
+                )
+            if response_shape in {"bullet_list", "steps"}:
+                return (
+                    f"- Closest visual match: {top_label} ({top_score:.0%}, {confidence} confidence)\n"
+                    "- Severity estimate: not reliable from a single image\n"
+                    "- What to check next: percent leaf area affected across multiple leaves and plants\n"
+                    "- Practical note: use field-wide incidence, not one leaf, to grade severity"
+                )
+            return (
+                f"The closest visual match is '{top_label}' ({top_score:.0%}, {confidence} confidence), "
+                "but I cannot estimate severity reliably from this single image alone. "
+                "Severity should be judged from how much leaf area is affected and how many leaves or plants show the same pattern across the field."
+            )
+
+        if intent == "evidence":
+            evidence_points: list[str] = []
+            lowered_label = top_label.lower()
+            if any(token in lowered_label for token in ["spot", "rot", "blight"]):
+                evidence_points.append("small dark lesions or spots are visible on the leaf surface")
+            if any(token in lowered_label for token in ["rust", "chlorosis", "yellow"]):
+                evidence_points.append("some discoloration or chlorotic areas may be present")
+            if not evidence_points:
+                evidence_points.append("the image suggests localized leaf damage, but the exact symptom pattern is unclear")
+
+            if response_shape == "table":
+                return (
+                    "| Item | Observation |\n"
+                    "| --- | --- |\n"
+                    f"| Closest visual match | {top_label} |\n"
+                    f"| Confidence | {confidence} ({top_score:.0%}) |\n"
+                    f"| Visible sign 1 | {evidence_points[0]} |\n"
+                    f"| Visible sign 2 | {evidence_points[1] if len(evidence_points) > 1 else 'limited by image quality'} |\n"
+                    "| Limitation | This is a low-confidence visual estimate, not a confirmed diagnosis |"
+                )
+            if response_shape in {"bullet_list", "steps"}:
+                return (
+                    f"- Closest visual match: {top_label} ({top_score:.0%}, {confidence} confidence)\n"
+                    f"- Visible sign: {evidence_points[0]}\n"
+                    f"- Visible sign: {evidence_points[1] if len(evidence_points) > 1 else 'image quality limits finer symptom reading'}\n"
+                    "- Limitation: this supports a tentative visual impression, not a confirmed diagnosis"
+                )
+            return (
+                f"The closest visual match is '{top_label}' ({top_score:.0%}, {confidence} confidence). "
+                f"The image appears to show {evidence_points[0]}, and "
+                f"{evidence_points[1] if len(evidence_points) > 1 else 'the image quality limits a more precise symptom read'}. "
+                "That supports only a tentative visual impression rather than a confirmed diagnosis."
+            )
+
+        if intent == "prevention":
+            prevention_steps = self._prevention_guidance_for_match(likely_family)
+            if response_shape == "table":
+                return (
+                    "| Item | Recommendation |\n"
+                    "| --- | --- |\n"
+                    f"| Closest visual match | {top_label} |\n"
+                    f"| Confidence | {confidence} ({top_score:.0%}) |\n"
+                    f"| Next-cycle priority 1 | {prevention_steps[0]} |\n"
+                    f"| Next-cycle priority 2 | {prevention_steps[1]} |\n"
+                    f"| Next-cycle priority 3 | {prevention_steps[2]} |"
+                )
+            return (
+                f"If this is indeed {likely_issue_text} on {likely_crop}, the next-cycle focus should be to "
+                f"{prevention_steps[0]}, {prevention_steps[1]}, and {prevention_steps[2]}. "
+                f"The visual match is only {top_score:.0%} ({confidence} confidence), so treat this as cautious prevention advice rather than a confirmed diagnosis."
+            )
+
+        if intent == "treatment":
+            treatment_steps = self._treatment_guidance_for_match(likely_family)
+            if response_shape == "table":
+                return (
+                    "| Item | Recommendation |\n"
+                    "| --- | --- |\n"
+                    f"| Closest visual match | {top_label} |\n"
+                    f"| Confidence | {confidence} ({top_score:.0%}) |\n"
+                    f"| Immediate action 1 | {treatment_steps[0]} |\n"
+                    f"| Immediate action 2 | {treatment_steps[1]} |\n"
+                    f"| Immediate action 3 | {treatment_steps[2]} |"
+                )
+            return (
+                f"The closest visual match is '{top_label}' ({top_score:.0%}, {confidence} confidence). "
+                f"My cautious next step would be to {treatment_steps[0]}, then {treatment_steps[1]}, and {treatment_steps[2]}. "
+                "Because the match is low-confidence, confirm the issue before committing to a specific product."
+            )
+
         if intent == "crop_id":
+            if response_shape == "table":
+                return (
+                    "| Item | Estimate |\n"
+                    "| --- | --- |\n"
+                    f"| Likely crop/plant | {likely_crop} |\n"
+                    f"| Confidence | {confidence} ({top_score:.0%}) |\n"
+                    f"| Alternative guesses | {alt_crop_text} |\n"
+                    "| Note | Visual estimate only, not a confirmed identification |"
+                )
+            if response_shape in {"bullet_list", "steps"}:
+                return (
+                    f"- Likely crop/plant: {likely_crop}\n"
+                    f"- Confidence: {confidence} ({top_score:.0%})\n"
+                    f"- Alternative guesses: {alt_crop_text}\n"
+                    "- Note: This is a visual estimate, not a confirmed identification"
+                )
             return (
                 f"Likely crop/plant: {likely_crop}. "
                 f"Confidence: {confidence} ({top_score:.0%}). "
@@ -776,6 +1337,22 @@ class AgriChatEngine:
             )
 
         if intent == "general":
+            if response_shape == "table":
+                return (
+                    "| Item | Estimate |\n"
+                    "| --- | --- |\n"
+                    f"| Best visual match | {top_label} |\n"
+                    f"| Confidence | {confidence} ({top_score:.0%}) |\n"
+                    f"| Alternative matches | {alternatives} |\n"
+                    "| Next input | Share crop name and the decision you need help with |"
+                )
+            if response_shape in {"bullet_list", "steps"}:
+                return (
+                    f"- Best visual match: {top_label} ({top_score:.0%}, {confidence} confidence)\n"
+                    f"- Alternative matches: {alternatives}\n"
+                    "- Limitation: I could not answer the full question reliably from the image alone\n"
+                    "- Next input: Share crop name and what decision you need help with"
+                )
             return (
                 "I could not reliably answer that exact question from the image alone. "
                 f"Closest visual match is '{top_label}' ({top_score:.0%}, {confidence} confidence). "
@@ -783,13 +1360,82 @@ class AgriChatEngine:
                 "If you share crop name and what decision you need (identify, severity, treatment), I can answer more directly."
             )
 
+        if response_shape == "table":
+            return (
+                "| Item | Estimate |\n"
+                "| --- | --- |\n"
+                f"| Best visual match | {top_label} |\n"
+                f"| Confidence | {confidence} ({top_score:.0%}) |\n"
+                f"| Alternative matches | {alternatives} |\n"
+                "| Note | Visual similarity estimate only, not a confirmed diagnosis |\n"
+                "| Next step | Share crop name and a clearer close-up of both sides of the leaf |"
+            )
+        if response_shape in {"bullet_list", "steps"}:
+            return (
+                f"- Best visual match: {top_label} ({top_score:.0%})\n"
+                f"- Confidence: {confidence}\n"
+                f"- Alternative matches: {alternatives}\n"
+                "- Note: This is a visual similarity estimate, not a confirmed diagnosis\n"
+                "- Next step: Share crop name and a clearer close-up of both sides of the leaf"
+            )
         return (
-            f"- Visual match: {top_label} ({top_score:.0%})\n"
-            "- Interpretation: This is a CLIP-based visual similarity estimate, not a lab diagnosis\n"
-            f"- Confidence (low/medium/high): {confidence}\n"
-            f"- Alternative matches: {alternatives}\n"
-            "- Next step: Share crop name and a clearer close-up of both sides of the leaf for better guidance"
+            f"The image most closely matches '{top_label}' ({top_score:.0%}, {confidence} confidence), "
+            "but this remains a visual similarity estimate rather than a confirmed diagnosis. "
+            f"Alternative matches include {alternatives}. "
+            "Share crop name and a clearer close-up of both sides of the leaf for better guidance."
         )
+
+    def _build_uncertain_visual_answer(self, message: str, intent: str) -> str:
+        response_shape = self._infer_visual_response_shape(message)
+
+        if response_shape == "table":
+            return (
+                "| Item | Status |\n"
+                "| --- | --- |\n"
+                f"| Request type | {intent} |\n"
+                "| Assessment | Uncertain from image |\n"
+                "| Limitation | The image does not provide enough reliable visual evidence |\n"
+                "| Best next input | Clearer close-up image in daylight plus crop name/location |"
+            )
+        if response_shape in {"bullet_list", "steps"}:
+            return (
+                "- Assessment: Uncertain from image\n"
+                "- Limitation: I do not have enough reliable visual evidence\n"
+                "- Best next input: A clearer close-up image in daylight\n"
+                "- Helpful context: Crop name, location, and when symptoms started"
+            )
+
+        if intent == "crop_id":
+            return (
+                "I cannot identify the crop confidently from this image alone. "
+                "A clearer close-up in daylight plus the crop context would help narrow it down."
+            )
+        if intent == "evidence":
+            return (
+                "I cannot point to reliable visual signs from this image alone. "
+                "A sharper close-up in daylight would help isolate the symptom pattern."
+            )
+        if intent == "severity":
+            return (
+                "I cannot judge severity reliably from this single image alone. "
+                "A field-level view plus several close-ups would be needed to estimate how widespread or advanced the issue is."
+            )
+        if intent == "prevention":
+            return (
+                "I cannot identify the issue confidently enough from this image alone to give disease-specific prevention advice. "
+                "The safest next-cycle steps are sanitation, clean planting material, better airflow, and early scouting."
+            )
+        if intent == "treatment":
+            return (
+                "I cannot identify the issue confidently enough from this image alone to give disease-specific treatment advice. "
+                "The safest next step is to confirm the diagnosis and avoid committing to a product based on a low-confidence image read."
+            )
+        if intent == "disease":
+            return (
+                "I cannot diagnose the issue confidently from this image alone. "
+                "A clearer close-up in daylight, plus the crop name and symptom timeline, would help."
+            )
+        return "I can see the image, but I need a clearer close-up or a more specific question to answer reliably."
 
     def _generate_text_only(self, prompt: str) -> str:
         assert self.text_model is not None
@@ -877,10 +1523,7 @@ class AgriChatEngine:
         if audio_bytes is not None:
             transcript = self._transcribe_audio_with_groq(audio_bytes, audio_filename)
             if transcript:
-                message = f"{message}\n\nAudio transcript:\n{transcript}"
                 used_modalities.append("audio_text")
-
-        prompt = self._build_text_prompt(message, history)
 
         crop_image_features = None
         image_obj: Image.Image | None = None
@@ -892,14 +1535,28 @@ class AgriChatEngine:
                 crop_image_features = self._encode_images([image_obj], expected_dim=expected_dim).unsqueeze(0)
             used_modalities.append("image")
 
+        pdf_text_context = ""
         pdf_figure_features = None
-        if pdf_bytes is not None and self.multimodal_model is not None:
-            figures = self._extract_pdf_figures(pdf_bytes)
-            if figures:
-                visual_inputs.extend(figures)
-                expected_dim = int(self.multimodal_model.config.pdf_figure.input_dim)
-                pdf_figure_features = self._encode_images(figures, expected_dim=expected_dim).unsqueeze(0)
+        if pdf_bytes is not None:
+            pdf_used = False
+            pdf_text_context = self._extract_pdf_text_context(pdf_bytes)
+            if pdf_text_context:
+                pdf_used = True
+                used_modalities.append("pdf_text")
+
+            if self.multimodal_model is not None:
+                figures = self._extract_pdf_figures(pdf_bytes)
+                if figures:
+                    pdf_used = True
+                    visual_inputs.extend(figures)
+                    expected_dim = int(self.multimodal_model.config.pdf_figure.input_dim)
+                    pdf_figure_features = self._encode_images(figures, expected_dim=expected_dim).unsqueeze(0)
+            if pdf_used and "pdf" not in used_modalities:
                 used_modalities.append("pdf")
+
+        supporting_context = self._build_supporting_context(transcript, pdf_text_context)
+        effective_message = self._append_supporting_context(message, supporting_context)
+        prompt = self._build_text_prompt(effective_message, history)
 
         has_visual_features = crop_image_features is not None or pdf_figure_features is not None
         has_visual_inputs = bool(visual_inputs)
@@ -907,7 +1564,7 @@ class AgriChatEngine:
         if self.notebook_visual_mode and has_visual_inputs:
             visual_source = image_obj if image_obj is not None else visual_inputs[0]
             # Pass history so the visual prompt is built with Qwen chat template + context
-            answer = self._generate_notebook_style_visual(visual_source, message, history)
+            answer = self._generate_notebook_style_visual(visual_source, effective_message, history)
         elif self.multimodal_model is not None and has_visual_features:
             answer = self._generate_multimodal(
                 prompt=prompt,
@@ -928,61 +1585,10 @@ class AgriChatEngine:
         visual_intent = self._infer_visual_intent(message)
 
         if has_visual_inputs and self._looks_off_topic_visual_response(answer, message=message, intent=visual_intent):
-            strict_prompt = self._build_strict_visual_prompt(message, history, visual_intent)
-            if self.multimodal_model is not None and has_visual_features:
-                strict_answer = self._generate_multimodal(
-                    prompt=strict_prompt,
-                    crop_image_features=crop_image_features,
-                    pdf_figure_features=pdf_figure_features,
-                )
-            elif self.notebook_visual_mode and visual_inputs:
-                if visual_intent == "disease":
-                    strict_question = (
-                        f"{message} "
-                        "Answer ONLY about the agricultural visual input. "
-                        "If uncertain, say 'Uncertain from image'. "
-                        "Use exactly 5 short bullet points: Crop, Visible signs, Likely issue, Confidence, Next step."
-                    )
-                elif visual_intent == "crop_id":
-                    strict_question = (
-                        f"{message} "
-                        "Identify the likely crop/plant in 2-3 concise sentences, include confidence, and one alternative guess. "
-                        "If uncertain, say 'Uncertain from image'."
-                    )
-                else:
-                    strict_question = (
-                        f"{message} "
-                        "Answer directly based only on the image. "
-                        "If uncertain, say 'Uncertain from image' and ask for one clarifying detail."
-                    )
-                strict_answer = self._generate_notebook_style_visual(visual_inputs[0], strict_question, history)
+            fallback_answer = self._build_visual_fallback_answer(visual_inputs, message=message, intent=visual_intent)
+            if fallback_answer is not None:
+                answer = fallback_answer
             else:
-                strict_answer = ""
-
-            strict_is_off_topic = self._looks_off_topic_visual_response(strict_answer, message=message, intent=visual_intent)
-            strict_is_empty_or_degenerate = not strict_answer.strip() or self._looks_degenerate(strict_answer)
-
-            if strict_is_off_topic and visual_intent == "disease":
-                fallback_answer = self._build_visual_fallback_answer(visual_inputs, message=message, intent=visual_intent)
-                if fallback_answer is not None:
-                    answer = fallback_answer
-                else:
-                    answer = (
-                        "- Crop: Uncertain from image\n"
-                        "- Visible signs: Could not reliably extract disease features\n"
-                        "- Likely issue: Uncertain from image\n"
-                        "- Confidence (low/medium/high): low\n"
-                        "- Next step: Provide a clearer close-up leaf image in daylight and include crop name/location"
-                    )
-            elif strict_is_empty_or_degenerate:
-                fallback_answer = self._build_visual_fallback_answer(visual_inputs, message=message, intent=visual_intent)
-                if fallback_answer is not None:
-                    answer = fallback_answer
-                else:
-                    answer = strict_answer or (
-                        "I can see the image, but I need a clearer close-up or a more specific question to answer reliably."
-                    )
-            else:
-                answer = strict_answer
+                answer = self._build_uncertain_visual_answer(message=message, intent=visual_intent)
 
         return ChatResult(answer=answer, transcript=transcript, used_modalities=used_modalities)
